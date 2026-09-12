@@ -33,15 +33,18 @@ memo reindex
 
 每个 agent 用自己的名字，**没有默认值** —— 记错归属比没有归属更糟。
 
-| Agent | 怎么配 |
-|---|---|
-| **claude** | `~/.claude/settings.json` 的 `env` 加 `"AGENTMEM_AGENT": "claude"` |
-| **codex** | `~/.codex/config.toml` 的 `[shell_environment_policy.set]` 加 `AGENTMEM_AGENT = "codex"` |
-| **kimi** | 启动脚本里 `set AGENTMEM_AGENT=kimi` |
-| **dsh** | profile 的环境变量里加 `AGENTMEM_AGENT=dsh` |
-| **gemini** | `~/.gemini/settings.json` 的 `env` 加 `AGENTMEM_AGENT=gemini` |
+| Agent | 怎么配 | 状态 |
+|---|---|---|
+| **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` | ✅ 已配 |
+| **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` | ✅ 已配 |
+| **gemini** | `~/.gemini/settings.json` → `env.AGENTMEM_AGENT = "gemini"` | ✅ 已配 |
+| **kimi** | 配置里没有 env 段 → 每次带 `--agent kimi` | 走参数 |
+| **dsh** | 配置里没有 env 段 → 每次带 `--agent dsh` | 走参数 |
 
-配不了环境变量就每次带 `--agent <名字>`。
+kimi 和 dsh 的 `config.toml` / `settings.yaml` 里没有注入环境变量的地方，
+所以走 `--agent`。把这句写进它们的指令文件即可：
+**「记忆用 `memo`，每次带 `--agent kimi`」**。
+
 
 ## 数据长什么样
 
