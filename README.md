@@ -1,6 +1,6 @@
 # agentmem
 
-五个 agent（`claude` `codex` `kimi` `dsh` `gemini`）共享的本地记忆。
+四个 agent（`claude` `codex` `kimi` `dsh`）共享的本地记忆。
 **无服务器、无账号、无云同步。** 数据全在 `~/.agentmem`。
 
 它只解决三件事：
@@ -37,7 +37,6 @@ memo reindex
 |---|---|---|
 | **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` | ✅ 已配 |
 | **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` | ✅ 已配 |
-| **gemini** | `~/.gemini/settings.json` → `env.AGENTMEM_AGENT = "gemini"` | ✅ 已配 |
 | **kimi** | 配置里没有 env 段 → 每次带 `--agent kimi` | 走参数 |
 | **dsh** | 配置里没有 env 段 → 每次带 `--agent dsh` | 走参数 |
 
@@ -68,10 +67,11 @@ kimi 和 dsh 的 `config.toml` / `settings.yaml` 里没有注入环境变量的�
 索引是所有 agent 共用的一个 SQLite；在 `add` 里写等于把写冲突从 JSONL 请回索引上。
 实测 100 个并发 `add` 会互相撞锁跑不完。现在 `add` 只做文件追加，无锁无 SQLite。
 
-**3. 检索用 FTS5 trigram + LIKE 兜底，没有向量。**
-向量要常驻约 570 MB 模型，五个 agent 各起一份就是 2.8 GB，收益不抵成本。
-实测 trigram 门槛是 **3 个字符**（`额度耗` 命中，`额度` 命中 0），
-所以查询不足 3 字符时退回 `LIKE`。
+**3. 检索 = 字面 + 语义，两路 RRF 融合。**
+检索 = FTS5 trigram（字面）+ e5 向量（语义），用 RRF 融合。
+实测 trigram 门槛是 **3 个字符**（`额度耗` 命中，`额度` 命中 0），所以不足 3 字符时退回 `LIKE`。
+向量当初被砍掉的理由（「常驻 570 MB × 五个 agent = 2.8 GB」）是**算错的账** ——
+那笔账只对常驻守护进程成立，而 `memo` 是短命 CLI：实测加载 574 ms、查询 6 ms、跑完即还内存。
 
 ## 迁移历史记忆
 
@@ -85,6 +85,6 @@ memo reindex
 ## 明确不做
 
 服务器 · 网页界面 · 账号密码 · 多租户/团队层 · 晋升审核 · 脱敏 · 邮件 ·
-云同步 · 向量检索 · MCP · 定时任务 · 守护进程。
+云同步 · MCP · 定时任务 · 守护进程。
 
 想要了再说。**上一个项目就是这么长大然后被放弃的。**
