@@ -8,6 +8,7 @@
     "memo": "bin/memo.mjs"
   },
   "dependencies": {
+    "@huggingface/transformers": "^4.2.0",
     "libsql": "^0.5.29"
   }
 }

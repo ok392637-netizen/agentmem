@@ -124,12 +124,68 @@ const CREATE_INDEX_SQL = `CREATE VIRTUAL TABLE IF NOT EXISTS mem USING fts5(
 // 水位表：记住每个日志文件已经索引到第几行。
 // 日志是 append-only，所以「已索引行数」就是可靠水位，不需要比对内容。
 const CREATE_MARK_SQL = 'CREATE TABLE IF NOT EXISTS srcmark(file TEXT PRIMARY KEY, lines INTEGER NOT NULL)';
+const CREATE_VEC_SQL = 'CREATE TABLE IF NOT EXISTS vec(id TEXT PRIMARY KEY, v BLOB NOT NULL)';
 
 function openIndex() {
   const db = new Database(INDEX_PATH);
   db.prepare(CREATE_INDEX_SQL).run();
   db.prepare(CREATE_MARK_SQL).run();
+  db.prepare(CREATE_VEC_SQL).run();
   return db;
+}
+
+// ---------------------------------------------------------------- 向量
+// 为什么敢加回来：实测加载模型 574ms、算一个查询向量 6ms、常驻 491MB。
+// 之前担心「五个 agent 各 570MB = 2.8GB」，那是**常驻进程**才成立的账；
+// memo 是短命 CLI，跑完就退出，内存立刻还回去。所以不需要守护进程。
+//
+// add 仍然不碰模型：只有 recall / reindex 才加载。写入永远是毫秒级。
+let cachedPipe = null;
+async function embedder() {
+  if (cachedPipe) return cachedPipe;
+  const { pipeline, env } = await import('@huggingface/transformers');
+  // 模型缓存放数据目录，不放 node_modules —— npm install 会清空后者。
+  env.cacheDir = path.join(ROOT, 'model-cache');
+  cachedPipe = await pipeline('feature-extraction', 'Xenova/multilingual-e5-small', { dtype: 'q8' });
+  return cachedPipe;
+}
+
+// e5 模型要求查询句加 "query: "、被检索的文档加 "passage: " 前缀。
+async function embedMany(texts, prefix) {
+  const pipe = await embedder();
+  const out = [];
+  for (const t of texts) {
+    const r = await pipe(prefix + String(t).slice(0, 2000), { pooling: 'mean', normalize: true });
+    out.push(Float32Array.from(r.data));
+  }
+  return out;
+}
+
+function vecToBlob(v) {
+  return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
+}
+
+// 坑（在上一个项目里踩过，代价是「语义检索看起来正常但排序完全随机」）：
+// libsql 取 BLOB 的类型**随取法而变** —— get() 给 Buffer，all() 给裸 ArrayBuffer，
+// 而 ArrayBuffer 既不可迭代也没有 length，Uint8Array.from() 对它静默返回空数组。
+// 于是每条向量都解码成长度 0，cosine 全返回 0，排序退化成插入序，且毫无报错。
+// 三种形态都必须兜住。
+function blobToVec(b) {
+  const bytes = b instanceof ArrayBuffer
+    ? new Uint8Array(b)
+    : ArrayBuffer.isView(b)
+      ? new Uint8Array(b.buffer, b.byteOffset, b.byteLength)
+      : Uint8Array.from(b);
+  const owned = new Uint8Array(bytes);  // 复制一份：独占内存且起点对齐
+  return new Float32Array(owned.buffer);
+}
+
+// 向量已归一化，点积即余弦。长度对不上一律返回 0（当作不相似）。
+function cosine(a, b) {
+  if (!a || !b || a.length !== b.length || a.length === 0) return 0;
+  let dot = 0;
+  for (let i = 0; i < a.length; i++) dot += a[i] * b[i];
+  return dot;
 }
 
 // 把日志里还没进索引的行补进去。
@@ -138,27 +194,41 @@ function openIndex() {
 // 在 add 里写等于把「写冲突」从 JSONL 请回到索引上 —— 实测 100 个并发 add
 // 会互相撞锁，600 秒没跑完。add 现在只做纯文件追加（无锁、无 SQLite），
 // 补索引推迟到 recall，反正只有检索才需要它。
-function syncIndex(db) {
+async function syncIndex(db, { quiet = true } = {}) {
   let files;
   try { files = fs.readdirSync(LOG_DIR); } catch { return 0; }
   const getMark = db.prepare('SELECT lines FROM srcmark WHERE file=?');
   const setMark = db.prepare('INSERT INTO srcmark(file,lines) VALUES (?,?) '
     + 'ON CONFLICT(file) DO UPDATE SET lines=excluded.lines');
-  let added = 0;
+  const putVec = db.prepare('INSERT OR REPLACE INTO vec(id,v) VALUES (?,?)');
+
+  // 先把待办全收集起来，再统一算向量：算向量是这里唯一慢的一步，
+  // 批量做才好给进度，也避免在事务里干耗。
+  const pending = [];
   for (const f of files) {
     if (!f.endsWith('.jsonl')) continue;
     const lines = fs.readFileSync(path.join(LOG_DIR, f), 'utf8').split('\n').filter(l => l.trim());
     const done = getMark.get(f)?.lines ?? 0;
     if (lines.length <= done) continue;
-    const pending = lines.slice(done);
-    db.transaction(() => {
-      for (const line of pending) {
-        try { indexOne(db, JSON.parse(line)); added += 1; } catch { /* 坏行跳过，不让一行毁掉索引 */ }
-      }
-      setMark.run(f, lines.length);
-    })();
+    for (const line of lines.slice(done)) {
+      try { pending.push(JSON.parse(line)); } catch { /* 坏行跳过，不让一行毁掉索引 */ }
+    }
+    setMark.run(f, lines.length);
   }
-  return added;
+  if (!pending.length) return 0;
+
+  db.transaction(() => { for (const r of pending) indexOne(db, r); })();
+
+  if (!quiet) process.stderr.write(`  正在为 ${pending.length} 条算向量…\n`);
+  const vectors = await embedMany(
+    pending.map(r => `${r.title || ''}\n${r.text || ''}`),
+    'passage: '
+  );
+  db.transaction(() => {
+    pending.forEach((r, i) => putVec.run(r.id, vecToBlob(vectors[i])));
+  })();
+
+  return pending.length;
 }
 
 function indexOne(db, rec) {
@@ -200,37 +270,58 @@ function cmdAdd(agent, args) {
   process.stdout.write(`已记录 ${rec.id}  [${rec.agent}] ${rec.title || rec.text.slice(0, 40)}\n`);
 }
 
-function cmdRecall(agent, args) {
+async function cmdRecall(agent, args) {
   const query = args._.join(' ').trim();
   if (!query) die('recall 需要查询词。');
   const limit = Number(args.limit) > 0 ? Math.min(Number(args.limit), 50) : 8;
   const db = openIndex();
-  syncIndex(db);   // 惰性补齐：add 只写日志，索引在这里追上
+  await syncIndex(db);   // 惰性补齐：add 只写日志，索引在这里追上
 
-  // 实测：FTS5 的 trigram 分词器需要 **3 个字符**起步 ——
+  // ---- 字面路：实测 FTS5 的 trigram 分词器需要 **3 个字符**起步
   // 「额度耗」(3字) 命中，「额度」(2字) 命中 0。中文两字词极多，所以必须兜底。
   const chars = [...query].length;
-  let rows;
+  let lexical;
   if (chars >= 3) {
     // FTS5 查询串里的双引号要转义，整体加引号当短语，避免被当成语法。
     const phrase = `"${query.replace(/"/g, '""')}"`;
-    rows = db.prepare(
+    lexical = db.prepare(
       'SELECT id,agent,ts,type,title,text FROM mem WHERE mem MATCH ? ORDER BY rank LIMIT ?'
-    ).all(phrase, limit);
+    ).all(phrase, limit * 2);
   } else {
-    rows = db.prepare(
+    lexical = db.prepare(
       `SELECT id,agent,ts,type,title,text FROM mem
        WHERE title LIKE '%'||?||'%' OR text LIKE '%'||?||'%' OR tags LIKE '%'||?||'%'
        ORDER BY ts DESC LIMIT ?`
-    ).all(query, query, query, limit);
+    ).all(query, query, query, limit * 2);
   }
+
+  // ---- 语义路：这是加回向量的全部理由 ——
+  // 「只记得大概思路、想不起当初用的词」时，字面路一条都召不回。
+  const qvec = (await embedMany([query], 'query: '))[0];
+  const scored = db.prepare('SELECT v.id AS id, v.v AS v, m.agent, m.ts, m.type, m.title, m.text '
+    + 'FROM vec v JOIN mem m ON m.id = v.id').all()
+    .map(r => ({ row: r, sim: cosine(qvec, blobToVec(r.v)) }))
+    .sort((a, b) => b.sim - a.sim)
+    .slice(0, limit * 2);
   db.close();
 
+  // ---- 融合：RRF。两条路都命中的排前面，各自独有的也保留。
+  const merged = new Map();
+  const bump = (r, rank, tag) => {
+    const cur = merged.get(r.id) || { row: r, score: 0, via: new Set() };
+    cur.score += 1 / (60 + rank);
+    cur.via.add(tag);
+    merged.set(r.id, cur);
+  };
+  lexical.forEach((r, i) => bump(r, i, '字面'));
+  scored.forEach((s, i) => bump(s.row, i, '语义'));
+
+  const rows = [...merged.values()].sort((a, b) => b.score - a.score).slice(0, limit);
   if (!rows.length) { process.stdout.write('没有命中。\n'); return; }
-  for (const r of rows) {
+  for (const { row: r, via } of rows) {
     const when = (r.ts || '').replace('T', ' ').slice(0, 16);
-    const body = (r.title || r.text || '').replace(/\s+/g, ' ').slice(0, 72);
-    process.stdout.write(`${when}  [${r.agent}] ${r.type ? `(${r.type}) ` : ''}${body}\n`);
+    const body = (r.title || r.text || '').replace(/\s+/g, ' ').slice(0, 66);
+    process.stdout.write(`${when}  [${r.agent}] ${r.type ? `(${r.type}) ` : ''}${body}  ·${[...via].join('+')}\n`);
   }
 }
 
@@ -250,19 +341,19 @@ function cmdWho(agent) {
   }
 }
 
-function cmdReindex() {
+async function cmdReindex() {
   // 索引是派生的：直接删掉重建，不做增量修复。坏了也不用诊断。
   for (const suffix of ['', '-wal', '-shm']) {
     try { fs.rmSync(INDEX_PATH + suffix, { force: true }); } catch { /* 不存在就算了 */ }
   }
   const db = openIndex();
-  const n = syncIndex(db);   // 水位全清空后，syncIndex 自然等价于全量重建
+  const n = await syncIndex(db, { quiet: false });  // 水位全清空后，syncIndex 等价于全量重建
   db.close();
   process.stdout.write(`索引已重建：${n} 条\n`);
 }
 
 // ---------------------------------------------------------------- 入口
-function main() {
+async function main() {
   const argv = process.argv.slice(2);
   const cmd = argv[0];
   const args = parseArgs(argv.slice(1));
@@ -289,11 +380,11 @@ function main() {
 
   switch (cmd) {
     case 'add': return cmdAdd(agent, args);
-    case 'recall': return cmdRecall(agent, args);
+    case 'recall': return await cmdRecall(agent, args);
     case 'who': return cmdWho(agent);
-    case 'reindex': return cmdReindex();
+    case 'reindex': return await cmdReindex();
     default: return die(`未知命令 ${cmd}。可用：add / recall / who / reindex`);
   }
 }
 
-main();
+main().catch((e) => die(String(e && e.message ? e.message : e)));
