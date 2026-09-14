@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'libsql';
+import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const LOG_DIR = path.join(ROOT, 'log');
@@ -145,7 +146,9 @@ async function embedder() {
   if (cachedPipe) return cachedPipe;
   const { pipeline, env } = await import('@huggingface/transformers');
   // 模型缓存放数据目录，不放 node_modules —— npm install 会清空后者。
-  env.cacheDir = path.join(ROOT, 'model-cache');
+  // 但**允许单独指定**：测试每次用一个临时 AGENTMEM_HOME，跟着它走的话
+  // 每跑一次验收就要重下 130MB 模型（实测会直接 fetch failed）。缓存是机器级的，不是库级的。
+  env.cacheDir = process.env.AGENTMEM_MODEL_CACHE || path.join(ROOT, 'model-cache');
   cachedPipe = await pipeline('feature-extraction', 'Xenova/multilingual-e5-small', { dtype: 'q8' });
   return cachedPipe;
 }
@@ -352,6 +355,9 @@ async function cmdReindex() {
   process.stdout.write(`索引已重建：${n} 条\n`);
 }
 
+// scribe/review 要用的那几样能力，打包传过去。
+const SCRIBE_CTX = { ROOT, openIndex, syncIndex, embedMany, cosine, blobToVec };
+
 // ---------------------------------------------------------------- 入口
 async function main() {
   const argv = process.argv.slice(2);
@@ -368,6 +374,11 @@ async function main() {
       '  memo who                                                      谁在线 + 撞车预警',
       '  memo reindex                                                  从日志重建索引',
       '',
+      '  memo scribe [--agent X] [--init] [--probe]   扫会话记录，自动产出候选记忆',
+      '      首次务必先跑 --init：把水位对到当前末尾，否则会回溯全部历史会话',
+      '  memo review [--limit N]                      交给**另一个家族**的模型审，通过才进库',
+      '  memo pending                                 看待审的和被驳回的',
+      '',
       '  身份来自环境变量 AGENTMEM_AGENT，或 --agent <名字>。没有默认值。',
       `  数据在 ${ROOT}`,
     ].join('\n')}\n`);
@@ -383,7 +394,12 @@ async function main() {
     case 'recall': return await cmdRecall(agent, args);
     case 'who': return cmdWho(agent);
     case 'reindex': return await cmdReindex();
-    default: return die(`未知命令 ${cmd}。可用：add / recall / who / reindex`);
+    // scribe/review 只用到这几样，单独传进去而不是反过来 import：
+    // lib 不依赖 bin，就不会有循环引用。
+    case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
+    case 'review': return await cmdReview(SCRIBE_CTX, args);
+    case 'pending': return cmdPending(SCRIBE_CTX);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / who / reindex / scribe / review / pending`);
   }
 }
 
