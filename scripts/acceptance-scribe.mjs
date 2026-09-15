@@ -83,7 +83,11 @@ if (isReview) {
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---------------------------------------------------------------- 配置
-const runOf = (who) => ['node', STUB, who];
+// 桩也必须带上「不落盘」开关 —— runModel 对它是硬拦截，不带就不许调。
+// 桩本身不认这个参数，但它就该在这里：测试用的命令行和真实的必须同构，
+// 否则「真实配置漏了开关」这件事测试根本碰不到。
+const NO_PERSIST = { claude: '--no-session-persistence', codex: '--ephemeral' };
+const runOf = (who) => ['node', STUB, who, NO_PERSIST[who]];
 fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
   claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')], run: runOf('claude') },
   codex: { model: 'stub', format: 'codex', transcripts: [path.join(XT, '*.jsonl')], run: runOf('codex') },
@@ -273,6 +277,26 @@ resetCalls();
 memo(['scribe']);
 ok('13 判定「不值得记」时不重试', calls().length === 1 && countDir('pending') === 0,
   `模型答 worth=false → 只调 ${calls().length} 次，没有第二次`);
+
+// ---- 14. run 里缺「不落盘」开关时必须拒绝调用（回归：这个坑真的踩了）
+// 少了它，scribe 每问一次就在用户的会话列表里留一条「你是记忆记录员…」，
+// 而且那些会话落在 ~/.claude/projects/ 下 —— 正是 scribe 自己要扫的目录，会回流。
+// 实测两天开发就塞进去 27 条 claude 会话 + 23 个 codex rollout。
+// 污染是**静默**的：不报错、不变慢，等被发现时已经几十条了，所以做成硬拦截而不是警告。
+const cfgPath = path.join(HOME, 'scribes.json');
+const goodCfg = fs.readFileSync(cfgPath, 'utf8');
+const broken = JSON.parse(goodCfg);
+broken.claude.run = ['node', STUB, 'claude'];          // 故意拿掉开关
+fs.writeFileSync(cfgPath, JSON.stringify(broken, null, 2), 'utf8');
+fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
+fs.appendFileSync(CT_FILE, claudeTurn('索引坏了直接删掉重建而不是增量修复', ['Write']), 'utf8');
+let guardMsg = '';
+try { guardMsg = memo(['scribe']); } catch (e) { guardMsg = String(e.stdout || '') + String(e.stderr || ''); }
+const blocked = countDir('pending') === 0 && /no-session-persistence/.test(guardMsg);
+fs.writeFileSync(cfgPath, goodCfg, 'utf8');            // 复原
+ok('14 缺「不落盘」开关时拒绝调模型', blocked,
+  `拿掉 --no-session-persistence → 不产出候选且报出缺失项；`
+  + `提示：${(guardMsg.match(/缺 --[a-z-]+/) || ['无'])[0]}`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 console.log(`测试数据目录（未删，可查看）：${HOME}`);
