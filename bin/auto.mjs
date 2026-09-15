@@ -46,6 +46,24 @@ if (!fs.existsSync(path.join(ROOT, 'scribemark.json'))) {
   process.exit(0);
 }
 
+// ---- 进程锁
+// SessionEnd 可能几秒内连开两次（多个会话同时退出），两个 auto 并跑会把同一批窗口
+// 各算一遍，白烧一倍额度。mkdir 是原子的：建不出来说明有人在跑，直接退。
+// 超过 30 分钟视为上一个进程已死（崩了没清锁），抢过来。
+const LOCK = path.join(ROOT, 'auto.lock');
+try {
+  fs.mkdirSync(LOCK);
+} catch {
+  const age = Date.now() - (fs.statSync(LOCK).mtimeMs || 0);
+  if (age < 30 * 60 * 1000) {
+    log(`\n===== ${stamp()} =====\n[跳过] 已有一个 auto 在跑（锁 ${Math.round(age / 1000)}s 前建立）。`);
+    process.exit(0);
+  }
+  log(`\n===== ${stamp()} =====\n[提示] 抢占了 ${Math.round(age / 60000)} 分钟前的陈旧锁。`);
+}
+const unlock = () => { try { fs.rmdirSync(LOCK); } catch { /* 已经没了 */ } };
+process.on('exit', unlock);
+
 log(`\n===== ${stamp()} =====`);
 for (const step of ['scribe', 'review']) {
   const t0 = Date.now();

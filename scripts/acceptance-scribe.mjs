@@ -48,6 +48,9 @@ if (mode === 'worthless' && !isReview) {
   process.exit(0);
 }
 if (isReview) {
+  // slow-review：拖慢审核，把「读候选 → 叫模型 → 写 log」之间的窗口撑开，
+  // 好让并发测试真的撞上去。不拖的话两个进程很可能前后脚跑完，测不到竞态。
+  if (mode === 'slow-review') { const t = Date.now(); while (Date.now() - t < 1500); }
   const verdict = mode === 'reject'
     ? { accept: false, reason: '只是流水账，没有可复用的判据' }
     : { accept: true, reason: '忠实于源片段且给了具体判据' };
@@ -297,6 +300,34 @@ fs.writeFileSync(cfgPath, goodCfg, 'utf8');            // 复原
 ok('14 缺「不落盘」开关时拒绝调模型', blocked,
   `拿掉 --no-session-persistence → 不产出候选且报出缺失项；`
   + `提示：${(guardMsg.match(/缺 --[a-z-]+/) || ['无'])[0]}`);
+
+// ---- 15. 两个 review 同时跑，同一个候选只能进库一次（回归：真的重复了）
+// 原先流程是「读 pending → 叫模型（30 秒）→ 写 log → 删文件」，那 30 秒里
+// 另一个进程会读到同一个候选。实测 auto.mjs 有两次运行相隔 1 秒，
+// 结果三条记忆各被写了两遍、id 完全相同。
+// 修法：先用原子改名把候选抢到手（rename 抢不到就抛 ENOENT），再叫模型。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
+fs.appendFileSync(CT_FILE, claudeTurn('presence 用读时 TTL 过滤而不是定时清理任务', ['Write']), 'utf8');
+memo(['scribe']);
+const before15 = countLog('claude');
+fs.writeFileSync(MODE, 'slow-review', 'utf8');
+const { execFile } = await import('node:child_process');
+const { promisify } = await import('node:util');
+const pExec = promisify(execFile);
+const oneReview = () => pExec(process.execPath, [CLI, 'review'], {
+  env: {
+    ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude',
+    AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+  },
+  cwd: REPO,
+}).catch(e => e);
+await Promise.all([oneReview(), oneReview()]);
+const gained = countLog('claude') - before15;
+const leftover = fs.existsSync(path.join(HOME, 'pending'))
+  ? fs.readdirSync(path.join(HOME, 'pending')).length : 0;
+ok('15 并发审核同一候选只进库一次', gained === 1 && leftover === 0,
+  `两个 review 进程同抢一个候选：log 增加 ${gained} 条（必须是 1），pending 残留 ${leftover} 个`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 console.log(`测试数据目录（未删，可查看）：${HOME}`);
