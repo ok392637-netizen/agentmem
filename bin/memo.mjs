@@ -317,9 +317,28 @@ async function cmdRecall(agent, args) {
     merged.set(r.id, cur);
   };
   lexical.forEach((r, i) => bump(r, i, '字面'));
-  scored.forEach((s, i) => bump(s.row, i, '语义'));
+  scored.forEach((s, i) => {
+    bump(s.row, i, '语义');
+    // 把**原始余弦**也带上。RRF 分数只由排名决定（首条恒为 1/(60+0)=0.01667），
+    // 拿它当相关度门槛等于没门槛 —— 实测「今天天气怎么样」和真问题的首条分数一模一样。
+    // 自动唤起要判「值不值得注入」，只能看余弦。
+    const cur = merged.get(s.row.id);
+    if (cur) cur.sim = Math.max(cur.sim || 0, s.sim);
+  });
 
   const rows = [...merged.values()].sort((a, b) => b.score - a.score).slice(0, limit);
+
+  // --json 给调用方完整结果和 RRF 分数。
+  // 自动唤起的 hook 需要**按相关度设门槛**：无差别注入会把上下文塞满不相关的东西，
+  // 而人读 recall 时可以自己忽略，hook 不能。分数只有这里有，所以必须暴露。
+  if (args.json) {
+    process.stdout.write(`${JSON.stringify(rows.map(({ row: r, score, sim, via }) => ({
+      id: r.id, ts: r.ts, agent: r.agent, type: r.type, title: r.title,
+      text: r.text, score, sim: sim || 0, via: [...via],
+    })), null, 0)}\n`);
+    return;
+  }
+
   if (!rows.length) { process.stdout.write('没有命中。\n'); return; }
   for (const { row: r, via } of rows) {
     const when = (r.ts || '').replace('T', ' ').slice(0, 16);
