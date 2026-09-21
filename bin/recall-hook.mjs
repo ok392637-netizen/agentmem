@@ -42,6 +42,15 @@ const MARK_TTL_MS = 7 * 24 * 3600 * 1000;
 
 const quit = () => process.exit(0);   // 永远 0：见文件头第 3 条
 
+// 身份：hooks.json 里只能写命令字符串、没法设环境变量，所以走参数。
+// 没有默认值这条纪律在这里依然成立 —— 但 recall 是只读的，记错身份不会污染归属，
+// 所以这里退而求其次给 claude 兜底，只为让 hook 永不失败。
+const argAgent = (() => {
+  const i = process.argv.indexOf('--agent');
+  return i > 0 && process.argv[i + 1] ? process.argv[i + 1] : '';
+})();
+const AGENT = argAgent || process.env.AGENTMEM_AGENT || 'claude';
+
 let hook = {};
 try {
   hook = JSON.parse(fs.readFileSync(0, 'utf8') || '{}');
@@ -51,9 +60,25 @@ try {
 
 const prompt = String(hook.prompt || '').trim();
 const sid = String(hook.session_id || hook.sessionId || '').trim();
+
+// 诊断日志：hook 到底有没有被调、被谁调、拿到了什么。
+// 没有这行就只能靠副作用反推「它是不是跑了」，实测为此绕了很久。
+try {
+  fs.mkdirSync(ROOT, { recursive: true });
+  fs.appendFileSync(path.join(ROOT, 'recall.log'),
+    `${new Date().toISOString()}  sid=${sid || '(无)'}  len=${prompt.length}  ${prompt.slice(0, 60).replace(/\s+/g, ' ')}\n`, 'utf8');
+} catch { /* 日志写不了也不能挡路 */ }
+
 if (prompt.length < MIN_PROMPT_CHARS) quit();
-// 注入的上下文块本身也会经过 UserPromptSubmit —— 认出来就走，别自己喂自己
-if (prompt.startsWith('【相关记忆')) quit();
+
+// ---- 防自我触发
+// scribe/review 是用 `claude -p` 和 dsh 调模型的，而那两个 CLI 会**照常触发
+// 自己的 UserPromptSubmit hook** —— 于是记忆系统给自己做召回：
+// 每次 scribe 都白加载一次 e5 模型（~1 秒），还把 scribe 的 prompt 当成用户提问
+// 写进会话标记。实测抓到过：标记文件里躺着「你是记忆记录员。判断下面这段…」。
+// 注入的上下文块自己也会再经过一次，一并挡掉。
+const SELF = ['【相关记忆', '你是记忆记录员', '你是记忆审核员', '你刚才给的引证'];
+if (SELF.some((m) => prompt.startsWith(m))) quit();
 
 try {
   fs.mkdirSync(MARK_DIR, { recursive: true });
@@ -76,7 +101,7 @@ try {
   }
 
   const out = execFileSync(process.execPath, [CLI, 'recall', prompt, '--limit', '5', '--json'], {
-    env: { ...process.env, AGENTMEM_AGENT: process.env.AGENTMEM_AGENT || 'claude' },
+    env: { ...process.env, AGENTMEM_AGENT: AGENT },
     encoding: 'utf8',
     timeout: 60000,
     maxBuffer: 8 * 1024 * 1024,

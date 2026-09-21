@@ -22,6 +22,14 @@ const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
 const LOG = path.join(ROOT, 'auto.log');
 
+// 身份走参数：hooks.json 只能写命令字符串，设不了环境变量。
+// scribe/review 的归属其实来自 scribes.json，这里只是满足 CLI 的「必须有身份」检查，
+// 但写对了日志才看得出是谁触发的。
+const AGENT = (() => {
+  const i = process.argv.indexOf('--agent');
+  return (i > 0 && process.argv[i + 1]) || process.env.AGENTMEM_AGENT || 'claude';
+})();
+
 fs.mkdirSync(ROOT, { recursive: true });
 const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19);
 const log = (s) => fs.appendFileSync(LOG, s.endsWith('\n') ? s : `${s}\n`, 'utf8');
@@ -30,7 +38,8 @@ const log = (s) => fs.appendFileSync(LOG, s.endsWith('\n') ? s : `${s}\n`, 'utf8
 // 不用 cmd 的 `start /b`：实测从 hook 那条调用链里它根本没把进程起起来，而且不报错。
 // 自己 spawn 自己是跨平台的，且失败看得见。
 if (!process.argv.includes('--worker')) {
-  const child = spawn(process.execPath, [import.meta.filename, '--worker'], {
+  // 把 --agent 一起传下去：不传的话 worker 丢身份，日志看不出是谁触发的。
+  const child = spawn(process.execPath, [import.meta.filename, '--worker', '--agent', AGENT], {
     detached: true, stdio: 'ignore', env: process.env,
   });
   child.unref();
@@ -70,7 +79,7 @@ for (const step of ['scribe', 'review']) {
   try {
     const out = execFileSync(process.execPath, [CLI, step], {
       // 身份对 scribe/review 无关紧要（归属来自 scribes.json），但 CLI 要求必须有。
-      env: { ...process.env, AGENTMEM_AGENT: process.env.AGENTMEM_AGENT || 'claude' },
+      env: { ...process.env, AGENTMEM_AGENT: AGENT },
       encoding: 'utf8',
       timeout: 30 * 60 * 1000,
       stdio: ['pipe', 'pipe', 'pipe'],
