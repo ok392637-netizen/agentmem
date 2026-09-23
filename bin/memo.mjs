@@ -220,18 +220,34 @@ async function syncIndex(db, { quiet = true } = {}) {
   }
   if (!pending.length) return 0;
 
-  db.transaction(() => { for (const r of pending) indexOne(db, r); })();
+  // 墓碑：`memo forget <id>` 往日志里追加一条 {forget: 目标id}，这里据此把它从索引里删掉。
+  //
+  // 为什么需要：**系统会忠实记下我说错的话。** 2026-09-23 实测 ——
+  // 我在会话里把一个路径分隔符引起的误判当成结论说了出来，scribe 照抄，
+  // 引证闸逐字核对**通过**（那句话我确实说了），异族审核也放行（它判不了被引用的话本身是错的）。
+  // 于是假记忆进库。日志是 append-only 真相源不能改，所以用墓碑：
+  // 原记录留着（「当时确实这么认为」也是事实），但不再被检索到。
+  const graves = pending.filter((r) => r && r.forget).map((r) => String(r.forget));
+  if (graves.length) {
+    const delMem = db.prepare('DELETE FROM mem WHERE id=?');
+    const delVec = db.prepare('DELETE FROM vec WHERE id=?');
+    db.transaction(() => { for (const g of graves) { delMem.run(g); delVec.run(g); } })();
+  }
+  const live = pending.filter((r) => r && !r.forget && !graves.includes(String(r.id)));
+  if (!live.length) return 0;
 
-  if (!quiet) process.stderr.write(`  正在为 ${pending.length} 条算向量…\n`);
+  db.transaction(() => { for (const r of live) indexOne(db, r); })();
+
+  if (!quiet) process.stderr.write(`  正在为 ${live.length} 条算向量…\n`);
   const vectors = await embedMany(
-    pending.map(r => `${r.title || ''}\n${r.text || ''}`),
+    live.map(r => `${r.title || ''}\n${r.text || ''}`),
     'passage: '
   );
   db.transaction(() => {
-    pending.forEach((r, i) => putVec.run(r.id, vecToBlob(vectors[i])));
+    live.forEach((r, i) => putVec.run(r.id, vecToBlob(vectors[i])));
   })();
 
-  return pending.length;
+  return live.length;
 }
 
 function indexOne(db, rec) {
@@ -271,6 +287,24 @@ function cmdAdd(agent, args) {
   // 纯文件追加：不开 SQLite、不加锁。索引由 recall 惰性补齐。
   fs.appendFileSync(path.join(LOG_DIR, `${agent}.jsonl`), `${JSON.stringify(rec)}\n`, 'utf8');
   process.stdout.write(`已记录 ${rec.id}  [${rec.agent}] ${rec.title || rec.text.slice(0, 40)}\n`);
+}
+
+// 撤回一条记错的记忆。日志是 append-only 真相源，所以不删行，追加墓碑。
+// 原记录留着 —— 「当时确实这么认为」本身也是事实，抹掉它就没法回答「闸为什么放行」。
+function cmdForget(agent, args) {
+  const target = String(args._[0] || '').trim();
+  if (!target) die('forget 需要目标 id：memo forget <id> [--reason "…"]');
+  const rec = {
+    id: crypto.randomUUID(),
+    ts: new Date().toISOString(),
+    agent,
+    forget: target,
+    reason: typeof args.reason === 'string' ? args.reason : '',
+  };
+  fs.appendFileSync(path.join(LOG_DIR, `${agent}.jsonl`), `${JSON.stringify(rec)}
+`, 'utf8');
+  process.stdout.write(`已墓碑 ${target}${rec.reason ? `（${rec.reason}）` : ''}
+`);
 }
 
 async function cmdRecall(agent, args) {
@@ -412,13 +446,14 @@ async function main() {
     case 'add': return cmdAdd(agent, args);
     case 'recall': return await cmdRecall(agent, args);
     case 'who': return cmdWho(agent);
+    case 'forget': return cmdForget(agent, args);
     case 'reindex': return await cmdReindex();
     // scribe/review 只用到这几样，单独传进去而不是反过来 import：
     // lib 不依赖 bin，就不会有循环引用。
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
     case 'review': return await cmdReview(SCRIBE_CTX, args);
     case 'pending': return cmdPending(SCRIBE_CTX);
-    default: return die(`未知命令 ${cmd}。可用：add / recall / who / reindex / scribe / review / pending`);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending`);
   }
 }
 

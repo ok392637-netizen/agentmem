@@ -329,6 +329,24 @@ const leftover = fs.existsSync(path.join(HOME, 'pending'))
 ok('15 并发审核同一候选只进库一次', gained === 1 && leftover === 0,
   `两个 review 进程同抢一个候选：log 增加 ${gained} 条（必须是 1），pending 残留 ${leftover} 个`);
 
+// ---- 16. forget：记错的能撤回，且原始日志只追加不改写
+// 2026-09-23 实测发现：**系统会忠实记下我说错的话**。我把一个路径分隔符引起的误判
+// 当成结论说了出来，scribe 照抄，引证闸逐字核对**通过**（那句话我确实说了），
+// 异族审核也放行（它判不了被引用的那句话本身是错的）。于是假记忆进库，
+// 而当时整套系统没有任何撤回手段 —— 这条测的就是补上的那个口子。
+const logPath = path.join(HOME, 'log', 'claude.jsonl');
+const readLines = () => fs.readFileSync(logPath, 'utf8').split('\n').filter(Boolean);
+const beforeLines = readLines().length;
+const victim = JSON.parse(readLines()[0]);
+memo(['forget', victim.id, '--reason', '前提是错的']);
+memo(['reindex']);
+const afterLines = readLines().length;
+const gone = !memo(['recall', victim.title.slice(0, 12), '--limit', '8']).includes(victim.title);
+ok('16 forget 撤回记错的记忆，日志只追加不改写',
+  gone && afterLines === beforeLines + 1,
+  `recall 已查不到「${victim.title.slice(0, 18)}」=${gone}；`
+  + `日志 ${beforeLines} → ${afterLines} 行（+1 条墓碑，原记录留着）`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 console.log(`测试数据目录（未删，可查看）：${HOME}`);
 process.exit(results.every(r => r.pass) ? 0 : 1);

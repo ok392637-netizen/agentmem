@@ -119,13 +119,22 @@ try {
     return `· [${r.agent} ${when}] ${r.title}\n  ${text}`;
   }).join('\n');
 
-  process.stdout.write(`${JSON.stringify({
-    hookSpecificOutput: {
-      hookEventName: 'UserPromptSubmit',
-      additionalContext: `【相关记忆 —— 来自 agentmem，本会话只注入这一次】\n${body}\n`
-        + `（这些是过去踩过的坑/做过的决定，不一定适用当前任务；需要更多用 \`memo recall <词>\`。）`,
-    },
-  })}\n`);
+  const text = `【相关记忆 —— 来自 agentmem，本会话只注入这一次】\n${body}\n`
+    + `（这些是过去踩过的坑/做过的决定，不一定适用当前任务；需要更多用 \`memo recall <词>\`。）`;
+
+  // **不同 agent 的注入契约不一样，形状给错就静默无效。**
+  // claude：hookSpecificOutput.additionalContext
+  // codex ：systemMessage —— 实测 codex 不认 additionalContext，
+  //         oh-my-codex 的 codex-native-hook.js 里就是把前者转成后者才生效的：
+  //           derivedSystemMessage = [reason, additionalContext].join('\n\n') → {systemMessage}
+  //         给错形状时 hook 照常跑、输出照常打印，模型就是看不到 —— 又一个「失败是绿色的」。
+  // codex 两个字段一起给：它对 UserPromptSubmit 是**原样透传**
+  //（oh-my-codex 里 additionalContext→systemMessage 的转换只对 PreToolUse 生效，见其
+  // sanitizeCodexHookOutput），而单给任一个实测都没注入成功，所以两个都放，哪个认就用哪个。
+  const payload = AGENT === 'codex'
+    ? { systemMessage: text, hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } }
+    : { hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: text } };
+  process.stdout.write(`${JSON.stringify(payload)}\n`);
 } catch {
   quit();
 }
