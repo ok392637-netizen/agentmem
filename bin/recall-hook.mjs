@@ -30,12 +30,17 @@ const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const MARK_DIR = path.join(ROOT, 'recalled');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
 
-// 相关度门槛。0.89 是量出来的：
-//   相关 —— 「codex 的模型配置会被自动改回去」0.909 · 「GPU 报 no kernel image」0.897
-//   无关 —— 「帮我改个变量名」0.868 · 「谢谢」0.858 · 「今天天气怎么样」0.852
-// e5 对中文的底噪很高（真·无关也有 0.85），能用的带宽只有 0.85–0.91，0.89 落在里面。
-// 偏精度：宁可漏掉半相关的，也不往上下文里塞噪音 —— 人读 recall 能自己忽略，注入不能。
-const SIM_MIN = 0.89;
+// 门槛看**精排分**，不看余弦。
+//
+// 余弦分不开：实测相关 0.888–0.911 / 无关 0.859–0.886，**重叠**。
+// 之前用 0.89 硬卡，边缘条目照样漏进来 —— 「去 GitHub 找成熟方案」这种问题
+// 被注入了「agentmem 接线完成」「kimi 走 --agent 参数」，完全不相关。
+//
+// 交叉编码器的 logit 完全分开（相关 +2.3~+5.3 / 无关 −1.9~−7.1，间隔 5.49），
+// 而且 **0 是模型自带的校准点**，不用再拍一个阈值。
+// `memo recall --json` 里的 rr 就是它。rr 为 null = 这次没跑精排
+// （粗筛 top-1 连 0.87 都不到，明显没命中，连模型都没加载）→ 一律不注入。
+const RR_MIN = 0;
 const MIN_PROMPT_CHARS = 12;   // 「好」「继续」「对」这类不查
 const MAX_INJECT = 2;
 const MARK_TTL_MS = 7 * 24 * 3600 * 1000;
@@ -109,7 +114,9 @@ try {
   });
 
   const rows = JSON.parse(out.trim().split('\n').pop() || '[]')
-    .filter((r) => (r.sim || 0) >= SIM_MIN)
+    // rr === null 表示压根没跑精排（粗筛就没到线）→ 不注入。
+    // 不退回余弦：余弦分不开，退回去等于把刚修掉的问题放回来。
+    .filter((r) => typeof r.rr === 'number' && r.rr > RR_MIN)
     .slice(0, MAX_INJECT);
   if (!rows.length) quit();
 

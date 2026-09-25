@@ -96,6 +96,36 @@ cli('alpha', ['reindex']);
 const legacyHit = cli('alpha', ['recall', '孤儿进程']);
 console.log(`\n迁移后检索历史记忆「孤儿进程」：\n${legacyHit.split('\n').slice(0, 3).map(s => `      ${s}`).join('\n')}`);
 
+// ---- 7. 精排把相关与无关分开（余弦做不到）
+// 实测：余弦相关 0.888–0.911 / 无关 0.859–0.886 **重叠**，所以门槛换成交叉编码器的 logit。
+const rrOf = (q) => {
+  const out = cli('alpha', ['recall', q, '--limit', '4', '--json']);
+  return JSON.parse(out.trim().split('\n').pop() || '[]');
+};
+// 查询词要对得上这个临时库的语料（合成数据 + 第 6 条迁进来的 189 条历史记忆）。
+// 「孤儿进程锁死数据库」在历史记忆里确有其事，上面第 6 条末尾就用它验过能召回。
+const hit = rrOf('claude-memo 被孤儿进程锁死了数据库怎么办');
+const miss = rrOf('今天天气怎么样啊朋友');
+const hitTop = hit.length && typeof hit[0].rr === 'number' ? hit[0].rr : null;
+const missMax = Math.max(-99, ...miss.map(r => (typeof r.rr === 'number' ? r.rr : -99)));
+ok('7 精排把相关与无关分开', hitTop !== null && hitTop > 0 && missMax <= 0,
+  `相关查询 top1 精排 ${hitTop === null ? '(没跑)' : hitTop.toFixed(2)}（应 >0）；`
+  + `无关查询最高 ${missMax === -99 ? '(没跑精排)' : missMax.toFixed(2)}（应 ≤0）`);
+
+// ---- 8. 精排不可用时必须降级，不能让 recall 整个失败
+// G4 第二问的答案要能被证明：模型拉不到（首次 266MB）、ONNX 崩了、超时，
+// 都只该退回纯余弦。把模型名指向一个不存在的仓库来制造这个失败。
+let degraded = ''; let crashed = false;
+try {
+  degraded = execFileSync(process.execPath, [CLI, 'recall', '并发写同一个文件', '--limit', '3'], {
+    env: { ...env('alpha'), AGENTMEM_RERANK_MODEL: 'agentmem/definitely-not-a-real-model' },
+    encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+} catch { crashed = true; }
+ok('8 精排不可用时降级而不是崩', !crashed && degraded.trim().length > 0 && !degraded.includes('·精排'),
+  `模型名指向不存在的仓库：recall 仍返回 ${degraded.trim().split('\n').filter(Boolean).length} 条结果，`
+  + `且不带精排标记（= 走了纯余弦）`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
 process.exit(results.every(r => r.pass) ? 0 : 1);
