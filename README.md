@@ -20,6 +20,7 @@ cd ~/dev/agentmem && npm install
 ```bash
 memo add --title "阿里云 DNS 主机记录只填前缀" --type pitfall --tags dns,aliyun
 memo recall 主机记录
+memo forget <id> --reason "记错了"   # 追加墓碑，原记录留着但不再被检索到
 memo who
 memo reindex
 ```
@@ -67,11 +68,27 @@ kimi 和 dsh 的 `config.toml` / `settings.yaml` 里没有注入环境变量的�
 索引是所有 agent 共用的一个 SQLite；在 `add` 里写等于把写冲突从 JSONL 请回索引上。
 实测 100 个并发 `add` 会互相撞锁跑不完。现在 `add` 只做文件追加，无锁无 SQLite。
 
-**3. 检索 = 字面 + 语义，两路 RRF 融合。**
-检索 = FTS5 trigram（字面）+ e5 向量（语义），用 RRF 融合。
-实测 trigram 门槛是 **3 个字符**（`额度耗` 命中，`额度` 命中 0），所以不足 3 字符时退回 `LIKE`。
+**3. 检索 = 两段式：粗筛（字面 + 语义，RRF 融合）→ 交叉编码器精排。**
+
+粗筛 = FTS5 trigram（字面）+ e5 向量（语义），RRF 融合取前 30；精排 = `bge-reranker-base` q8 重排。
 向量当初被砍掉的理由（「常驻 570 MB × 五个 agent = 2.8 GB」）是**算错的账** ——
 那笔账只对常驻守护进程成立，而 `memo` 是短命 CLI：实测加载 574 ms、查询 6 ms、跑完即还内存。
+
+四条实测结论，每条都推翻过一个先前的判断：
+
+- **字面路要按词项 OR，不能整句当短语。** trigram 下短语 = 连续子串，整句查询恒返回 0 条 ——
+  这条路曾经**一直是死的**，`·字面` 标记从没出现过，只看结果看不出来。
+  不引入中文分词器：trigram 索引本身就是分词器，把查询切成 3 字窗口逐个 OR，
+  bm25 的 IDF 自动压低「怎么办」抬高「会话记」。停用词表要跟新说法永远赛跑，IDF 不用维护。
+- **字面路只取 12 条，语义路取 30 条。** 两路权重相同、池子封顶 30，所以融合后 ≈ 各路 top-15；
+  字面路也取 30 条时会把语义路第 16–30 名整段挤掉，**修召回反而弄丢一条**。
+- **精排必须逐条算。** q8 动态量化的 scale 按整批张量算，打成一批会让同一对的分被邻居挪动
+  **0.71 个 logit**，而注入门槛就建在这个分上。逐条算之后分数是 `(查询, 条目)` 的纯函数，
+  而且**快 3.5 倍**（30 条 555 ms vs 一批 1977 ms —— 批处理把每行补齐到最长那行，短文档全在空算）。
+- **注入门槛 2.5，不是 0。** 「0 是模型自带的校准点」是在会摆动的批算分数上得出的，已作废。
+
+`scripts/bench-recall.mjs` 是这些结论的来源：14 条转述型查询（刻意避开标题用词）
++ 8 条字面型查询（粘报错串/标识符）+ 6 条真闲聊，量的是**正确那条排第几**。
 
 ## 迁移历史记忆
 
@@ -82,11 +99,11 @@ memo reindex
 
 幂等，跑几次都一样。归属统一写 `legacy:claude-memo` —— 不假装是某个 agent 写的。
 
-## 自动记忆（claude / codex）
+## 自动记忆（claude / codex / dsh）
 
-不用自己想着写。`claude` 的 `SessionEnd` hook 会在后台：
+不用自己想着写。每家的会话结束 hook 都会在后台：
 
-1. **scribe** —— 扫两家新增的会话记录，各用**自己家族的小模型**判断有没有值得长期记住的事
+1. **scribe** —— 扫三家新增的会话记录，各用**自己家族的小模型**判断有没有值得长期记住的事
 2. **review** —— 候选交给**环形下一家**的模型审，通过了才进库
 
 ```bash
@@ -98,14 +115,24 @@ memo pending           # 看待审的 + 被驳回的
 
 模型配置在 `~/.agentmem/scribes.json`，**模型名一定会腐烂**所以外置在那里，不写死在代码里。
 
-| agent | scribe 用 | 审核它的 |
-|---|---|---|
-| claude | `haiku` | codex 的 `gpt-5.6-luna` |
-| codex | `gpt-5.6-luna` @`low` | claude 的 `haiku` |
+环是 claude → codex → dsh → claude，**审核者永远是异族**：
 
-**一个 hook 覆盖两个 agent**：scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里，
-所以 codex 的 `hooks.json` 一个字都没动（那文件被 oh-my-codex 占着，还有 `trusted_hash` 校验）。
-代价是 codex 的会话要等下一次 claude 会话结束才被扫到 —— 日志 append-only，晚扫不丢。
+| agent | scribe 用 | 审核它的 | 记录 | 唤起 |
+|---|---|---|---|---|
+| claude | `haiku` | codex 的 `gpt-5.6-luna` | `SessionEnd` hook | `UserPromptSubmit` hook |
+| codex | `gpt-5.6-luna` @`low` | dsh 的 `deepseek-flash` | `Stop` hook | `UserPromptSubmit` hook |
+| dsh | `deepseek-flash` | claude 的 `haiku` | `Stop` hook（走官方 bridge 插件）| 自写 cordis 插件 |
+
+**scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里** —— 所以任一家的 hook 都能扫全部三家，
+日志 append-only，晚扫不丢。
+
+三个接线上的坑，都踩过：
+- **codex 的 `hooks.json` 有 `trusted_hash` 白名单**：没登记的 hook **被静默跳过，不报错**。
+  登记算法反推出来了，`scripts/codex-hook-trust.mjs --verify` 先对现有条目验 7/7 再写。
+- **codex 的注入要 `systemMessage` 和 `additionalContext` 两个字段都给**，单给任一个实测都不生效。
+- **dsh 官方 bridge 的 `UserPromptSubmit` 不触发**（根因未确认），所以唤起改走自写插件
+  `dsh-plugin/`。它装在 pnpm 管的 `node_modules` 里，**`pnpm install` 会静默抹掉它** ——
+  恢复：`node scripts/install-dsh-plugin.mjs`。
 
 ### 四道闸，三道不需要信任模型
 
@@ -136,9 +163,16 @@ e5 对中文相似度整体偏高（真·无关的两条也有 0.88），能用�
 
 **它补充而不取代主动 `memo add`**：「这个项目不值得做」这类战略判断，scribe 在 transcript 里看不出来。
 
+**召回的已知上限（2026-09-28 量出来的）**：22 条查询里 **20 条粗筛都能捞到**，
+所以瓶颈**不在粗筛**；卡住的是 4 条**用词完全不重叠**的 ——
+比如问「第一次跑自动记录把所有历史会话都翻了一遍」，库里那条叫「无初始化水位导致冷启动爆炸」，
+把这一对直接交给精排也只有 −4.39，只有字面出现「冷启动」才给 +2.94。
+**不是池子太小**（加大池子对它无用，已实测），是交叉编码器接不上这种零锚点的转述。
+要治只能上查询改写／HyDE，那意味着每条 prompt 多一次模型调用 —— 当前不做，记着这个上限。
+
 ## 明确不做
 
 服务器 · 网页界面 · 账号密码 · 多租户/团队层 · 晋升审核 · 脱敏 · 邮件 ·
-云同步 · MCP · 定时任务 · 守护进程 · kimi/dsh 的自动记忆（先跑 claude+codex 一段时间看质量）。
+云同步 · MCP · 定时任务 · 守护进程。
 
 想要了再说。**上一个项目就是这么长大然后被放弃的。**

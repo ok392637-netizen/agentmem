@@ -192,13 +192,27 @@ function blobToVec(b) {
 // 这不是调参能解决的：双编码器把 query 和 doc **分开编码**，两者没有交互。
 //
 // 交叉编码器把 query+doc 拼在一起过一遍 attention，于是能判出
-// 「no kernel image ↔ Volta/sm_70」这种要领域知识的关联：
-//   相关 +2.34 ~ +5.33 / 无关 −1.88 ~ −7.13，**间隔 5.49**，而且 **0 就是天然门槛**。
+// 「no kernel image ↔ Volta/sm_70」这种要领域知识的关联。
+// 2026-09-28 在 22 条真查询 + 6 条真闲聊上重测（分数已改成逐条算，稳定可比）：
+//   该命中的 2.51 ~ 6.63（另有 4 条拿负分，见下）/ 不该注入的 0.11 ~ 2.42。
+// **门槛不在 0，在 2.5**，写在 recall-hook.mjs 里（那是唯一做注入决策的地方）。
 //
 // ⚠️ 必须喂**标题 + 正文**。只喂标题时那条最关键的（GPU→Volta）得分比无关的还低，
 //    我差点据此判定「reranker 不行」—— 判据大多在正文里，只喂标题等于把证据藏起来。
 // ⚠️ 必须取**原始 logit**：text-classification pipeline 的 score 过了 sigmoid，
 //    八对全部饱和成 1.00000。
+//
+// ⚠️ **必须逐条算，不能打成一批。**（2026-09-28 实测，推翻了上一版「0 是模型自带的
+//    校准点」那句话。）同一个 (查询, 条目) 对，单独算 −2.64、混在 30 条批次里算 −1.93，
+//    换一批陪跑的又变 −2.20 / −2.14 —— **摆动 0.71 个 logit**。
+//    补齐长度不是原因：强行定长到 512 之后三组批算的值一个没变，组间仍差 0.27。
+//    是 **q8 动态量化的 scale 按整批张量算**，别的行的数值大小会挪动本行的量化误差。
+//    代价是真实发生过的：同一条闲聊 prompt 两次运行一次判 −2.13 一次判 +0.07，
+//    也就是**注入与否在抛硬币**，而我当时把它当成「阈值定得准」汇报了。
+//    逐条算之后分数是 (查询, 条目) 的纯函数（重算逐字节一致），
+//    而且**反而快 3.5 倍**：30 条逐条 555ms vs 打成一批 1977ms ——
+//    批处理要把每行补齐到最长那行（~512 token），短文档全在陪跑空算。
+//    （所以上一版「q8 分离度比 fp32 好 5.49 vs 4.22」那个数也是在批次里测的，不可信。）
 //
 // 模型名与阈值**绑在一起写**：换模型阈值就变，分开放迟早对不上。
 // 允许用环境变量覆盖模型名。两个理由：
@@ -207,11 +221,13 @@ function blobToVec(b) {
 //      没有这个口子，那条降级路径就只能靠嘴说，测不到。
 const RERANK_MODEL = process.env.AGENTMEM_RERANK_MODEL || 'Xenova/bge-reranker-base';
 const RERANK_DTYPE = 'q8';        // 实测 q8 分离度比 fp32 还好（5.49 vs 4.22），且快一倍
-const RERANK_MIN = 0;             // 该模型的天然校准点
 // 粗筛交给精排的候选数。**这个数要明显大于最终返回的 limit** ——
 // 两段式的意义是「粗筛放宽、精排收紧」，候选池太小等于没做第二段。
-// 30 × 77ms ≈ 2.3s，一个会话付一次，换来正确记忆排在第 5/第 9 时也能被捞出来。
-const RERANK_POOL = 30;
+// 逐条 19ms（不是原来算的 77ms —— 那是批算被补齐拖慢后的数），所以池子便宜了：
+// 30 条 ≈ 0.6s，一个会话付一次，换来正确记忆排在第 5/第 9 时也能被捞出来。
+// 允许环境变量覆盖，为的是**能测批次无关性**：同一条目在池 8 和池 30 下必须同分。
+// 没有这个口子，「逐条算所以分数稳定」就只能靠嘴说。
+const RERANK_POOL = Number(process.env.AGENTMEM_RERANK_POOL) || 30;
 const RERANK_SIM_FLOOR = 0.87;    // 粗筛都没到这个线，就别为它加载 266MB 模型
 
 let cachedRanker = null;
@@ -231,16 +247,61 @@ async function reranker() {
 async function rerank(query, rows) {
   try {
     const { tokenizer, model } = await reranker();
-    const docs = rows.map((r) => `${r.title || ''}。${(r.text || '').slice(0, 800)}`);
-    const inputs = await tokenizer(docs.map(() => query), {
-      text_pair: docs, padding: true, truncation: true,
-    });
-    const { logits } = await model(inputs);
-    return logits.tolist().map((x) => x[0]);
+    const out = [];
+    // **逐条算，不打成一批。** 见上面「逐条」那段：批算的分数会被同批其他条目挪动，
+    // 而且还更慢。
+    for (const r of rows) {
+      const doc = `${r.title || ''}。${(r.text || '').slice(0, 800)}`;
+      const inputs = await tokenizer([query], { text_pair: [doc], truncation: true });
+      const { logits } = await model(inputs);
+      out.push(logits.tolist()[0][0]);
+    }
+    return out;
   } catch (e) {
     process.stderr.write(`memo: 精排不可用，退回纯余弦（${String(e && e.message).split('\n')[0].slice(0, 70)}）\n`);
     return null;
   }
+}
+
+// ---------------------------------------------------------------- 字面路的词项切分
+//
+// ⚠️ 原来这里把**整句当短语**查（`"dsh 的会话记录存在哪里"`）。trigram 分词器下
+//    短语 = 连续子串，于是**任何真实查询都恒返回 0 条** —— 字面路一直是死的，
+//    混合检索实际退化成纯语义。而 `·字面` 标记从没在输出里出现过，光看结果看不出来。
+//    实测同一查询：整句短语 0 条 / 隐式 AND 0 条 / 按词项 OR **5 条且正确的全在里面**。
+//
+// 为什么不引入中文分词器：**trigram 索引本身就是分词器**。把查询切成 3 字窗口逐个 OR，
+// bm25 的 IDF 会自动压低「怎么办」「的问题」这类到处都有的窗口、抬高「会话记」这种罕见的。
+// 这是 R13 那条「优先选不需要枚举形态的设计」—— 停用词表要跟着新说法永远赛跑，IDF 不用维护。
+const MAX_LEX_TERMS = 40;   // 自动唤起拿整句 prompt 当查询，不封顶会切出上百个窗口
+
+// 字面路只取前 12 条，比语义路少得多。**这不是随手调的参数，是 RRF 的算术决定的**：
+// 两条路权重相同、融合后的池子封顶 RERANK_POOL，于是 top-30 ≈ 各路 top-15。
+// 第一版字面路也取 30 条，实测把语义路第 16–30 名整段挤掉了 ——
+// 基准里「第一次跑自动记录把所有历史会话都翻了一遍」原本在语义第 28 名，
+// 改完直接掉出候选池，**修召回反而弄丢了一条**。
+// 12 这个数的依据是字面路的职责：它是来捞**罕见字面串**的（标识符、报错原文、版本号），
+// 这类东西 IDF 高、必然落在 bm25 最前面；第 12 名之后就只是共享了某个常见三字窗口的噪声。
+const LEX_LIMIT = 12;
+
+function lexTerms(query) {
+  const fts = []; const like = [];
+  // 拉丁/数字串走第一分支，其余文字（中日韩等）走第二分支；标点和空白都是分隔符。
+  for (const run of String(query).match(/[A-Za-z0-9_.-]+|[\p{L}\p{N}]+/gu) || []) {
+    if (/^[A-Za-z0-9_.-]+$/.test(run)) {
+      if (run.length >= 3) fts.push(run.toLowerCase());   // 1–2 字符的拉丁串是噪声
+      continue;
+    }
+    const cs = [...run];
+    // 两字中文 trigram 索引不到（「额度」命中 0，「额度耗」命中），只能走 LIKE；
+    // 单字不查 —— 一个汉字能 LIKE 中半个库。
+    if (cs.length < 3) { if (cs.length === 2) like.push(run); continue; }
+    for (let i = 0; i + 3 <= cs.length; i++) fts.push(cs.slice(i, i + 3).join(''));
+  }
+  return {
+    fts: [...new Set(fts)].slice(0, MAX_LEX_TERMS),
+    like: [...new Set(like)].slice(0, 4),
+  };
 }
 
 // 向量已归一化，点积即余弦。长度对不上一律返回 0（当作不相似）。
@@ -374,25 +435,34 @@ async function cmdRecall(agent, args) {
   const db = openIndex();
   await syncIndex(db);   // 惰性补齐：add 只写日志，索引在这里追上
 
-  // ---- 字面路：实测 FTS5 的 trigram 分词器需要 **3 个字符**起步
-  // 「额度耗」(3字) 命中，「额度」(2字) 命中 0。中文两字词极多，所以必须兜底。
+  // ---- 字面路：按词项 OR，不是整句短语（见上面 lexTerms 那段的实测）
   // 粗筛要捞够喂给精排的量。原来是 limit*2 —— limit=3 时只有 6 条，
   // 池子再大也填不满，正确记忆排在第 9 就永远进不来。
   const cand = Math.max(limit * 2, RERANK_POOL);
-  const chars = [...query].length;
-  let lexical;
-  if (chars >= 3) {
-    // FTS5 查询串里的双引号要转义，整体加引号当短语，避免被当成语法。
-    const phrase = `"${query.replace(/"/g, '""')}"`;
-    lexical = db.prepare(
-      'SELECT id,agent,ts,type,title,text FROM mem WHERE mem MATCH ? ORDER BY rank LIMIT ?'
-    ).all(phrase, cand);
-  } else {
-    lexical = db.prepare(
+  const { fts, like } = lexTerms(query);
+  const lexSeen = new Set();
+  const lexical = [];
+  const takeLex = (rows) => {
+    for (const r of rows) if (!lexSeen.has(r.id)) { lexSeen.add(r.id); lexical.push(r); }
+  };
+  if (fts.length) {
+    // 每个词项单独加引号当短语（一个 3 字窗口 = 恰好一个 trigram token），
+    // 再 OR 起来。引号内的双引号按 FTS5 规则双写转义。
+    const expr = fts.map((t) => `"${t.replace(/"/g, '""')}"`).join(' OR ');
+    try {
+      takeLex(db.prepare(
+        'SELECT id,agent,ts,type,title,text FROM mem WHERE mem MATCH ? ORDER BY rank LIMIT ?'
+      ).all(expr, LEX_LIMIT));
+    } catch {
+      // 查询串被 FTS5 拒了就当字面路没命中 —— 语义路还在，不能让整个 recall 失败。
+    }
+  }
+  for (const t of like) {
+    takeLex(db.prepare(
       `SELECT id,agent,ts,type,title,text FROM mem
        WHERE title LIKE '%'||?||'%' OR text LIKE '%'||?||'%' OR tags LIKE '%'||?||'%'
        ORDER BY ts DESC LIMIT ?`
-    ).all(query, query, query, cand);
+    ).all(t, t, t, LEX_LIMIT));
   }
 
   // ---- 语义路：这是加回向量的全部理由 ——
@@ -413,7 +483,7 @@ async function cmdRecall(agent, args) {
     cur.via.add(tag);
     merged.set(r.id, cur);
   };
-  lexical.forEach((r, i) => bump(r, i, '字面'));
+  lexical.slice(0, LEX_LIMIT).forEach((r, i) => bump(r, i, '字面'));
   scored.forEach((s, i) => {
     bump(s.row, i, '语义');
     // 把**原始余弦**也带上。RRF 分数只由排名决定（首条恒为 1/(60+0)=0.01667），

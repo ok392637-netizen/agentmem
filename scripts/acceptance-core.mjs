@@ -126,6 +126,26 @@ ok('8 精排不可用时降级而不是崩', !crashed && degraded.trim().length 
   `模型名指向不存在的仓库：recall 仍返回 ${degraded.trim().split('\n').filter(Boolean).length} 条结果，`
   + `且不带精排标记（= 走了纯余弦）`);
 
+// ---- 9. 精排分必须与「同批还有谁」无关
+// 逐条算是刻意的，不是没想到可以批量：q8 动态量化的 scale 按整批张量算，
+// 打成一批会让同一个 (查询, 条目) 对的分被邻居挪动 —— 实测 0.71 个 logit，
+// 而**注入门槛就建在这个分上**，摆动 0.71 等于门槛在抛硬币。
+// 这条闸把它钉住：谁为了「优化」把 rerank 改回批量，这里立刻红。
+const rrMap = (pool) => {
+  const out = execFileSync(process.execPath, [CLI, 'recall', 'claude-memo 被孤儿进程锁死了数据库怎么办', '--limit', '30', '--json'], {
+    env: { ...env('alpha'), AGENTMEM_RERANK_POOL: String(pool) },
+    encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const rows = JSON.parse(out.trim().split('\n').pop() || '[]');
+  return new Map(rows.filter(r => typeof r.rr === 'number').map(r => [r.id, r.rr]));
+};
+const rrSmall = rrMap(6);
+const rrBig = rrMap(30);
+const shared = [...rrSmall.keys()].filter(id => rrBig.has(id));
+const drift = Math.max(0, ...shared.map(id => Math.abs(rrSmall.get(id) - rrBig.get(id))));
+ok('9 精排分与批次无关', shared.length >= 3 && drift === 0,
+  `池 6 与池 30 共有 ${shared.length} 条，最大分差 ${drift}（必须是 0 —— 分数得是 (查询,条目) 的纯函数）`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
 process.exit(results.every(r => r.pass) ? 0 : 1);
