@@ -126,7 +126,12 @@ memo pending           # 看待审的 + 被驳回的
 **scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里** —— 所以任一家的 hook 都能扫全部三家，
 日志 append-only，晚扫不丢。
 
-三个接线上的坑，都踩过：
+四个接线上的坑，都踩过：
+- **会话结束弹窗抢焦点**（2026-10-08 修）：worker 是 `detached` 起的，Windows 上等于**没有控制台**；
+  它起的 `memo scribe/review` 没控制台可继承，系统就新建一个可见的，Win11 默认交给 Windows Terminal
+  → 每次会话结束弹 2 个窗口、抢 2 次焦点（codex/dsh 的 Stop 每轮回复都触发）。
+  修法是 worker 起子进程时 `windowsHide: true`，下面的 claude/codex/dsh 都继承那个隐藏控制台。
+  闸：`node scripts/acceptance-nowindow.mjs` —— 枚举真实窗口、盯前台，不查代码里有没有那个选项。
 - **codex 的 `hooks.json` 有 `trusted_hash` 白名单**：没登记的 hook **被静默跳过，不报错**。
   登记算法反推出来了，`scripts/codex-hook-trust.mjs --verify` 先对现有条目验 7/7 再写。
 - **codex 的注入要 `systemMessage` 和 `additionalContext` 两个字段都给**，单给任一个实测都不生效。

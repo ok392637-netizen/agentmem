@@ -83,6 +83,15 @@ for (const step of ['scribe', 'review']) {
       encoding: 'utf8',
       timeout: 30 * 60 * 1000,
       stdio: ['pipe', 'pipe', 'pipe'],
+      // ⚠️ 必须有。上面 detached 起的 worker 在 Windows 上是 DETACHED_PROCESS ——
+      //    **没有控制台**。它起的子进程是控制台程序、又无控制台可继承，Windows 就新建一个
+      //    **可见的**；Win11 默认交给 Windows Terminal → 每一步弹一个窗口并抢走焦点。
+      //    实测（2026-10-08，用户报告「每次对话结束弹窗打断其他应用」）：一次会话结束
+      //    弹 2 个、抢 2 次焦点，而 codex/dsh 的 Stop 每轮回复都触发。
+      //    windowsHide + stdio 全走管道 → libuv 给 CREATE_NO_WINDOW：子进程有控制台但没窗口，
+      //    它再往下起的 claude/codex/dsh 都继承这个隐藏控制台，所以只需要在这一层设。
+      //    闸：scripts/acceptance-nowindow.mjs（枚举真实窗口，不查这行代码在不在）。
+      windowsHide: true,
     });
     log(`[${step}] ${Math.round((Date.now() - t0) / 1000)}s\n${out.trim()}`);
   } catch (e) {
