@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { pathToFileURL } from 'node:url';
 
 const run = promisify(execFile);
 const REPO = '~/dev/agentmem';
@@ -167,6 +168,24 @@ const tailRec = { id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 
 fs.appendFileSync(logFile, JSON.stringify(tailRec), 'utf8');   // 故意不写换行
 const found11 = cli('alpha', ['recall', '只差最后一个换行', '--limit', '3']).includes('只差最后一个换行的记录');
 ok('11 缺最后换行但能解析的尾行照样进索引', found11, `检索到=${found11}`);
+
+// ---- 12. 追加记录时，别人恰好在「我决定怎么写」和「我真正写」之间留下半截行 —— 我的记录也必须完整
+// Codex 第五轮复核实测打穿的上一版：先看文件尾、是换行就直接写；看完之后不拿锁的 `memo add`
+// 写了半行被杀，我的记录接在后面，整行解析不了。这里在同一个进程里替换 fs.appendFileSync，
+// 在真正写之前先插进去一段半截行，模拟那一瞬间。
+const { appendRecord } = await import(pathToFileURL(path.join(REPO, 'lib', 'jsonl.mjs')).href);
+const raceFile = path.join(HOME, 'race.jsonl');
+fs.writeFileSync(raceFile, `${JSON.stringify({ id: 'before' })}\n`, 'utf8');
+const realAppend = fs.appendFileSync;
+fs.appendFileSync = function injected(p, data, ...rest) {
+  fs.appendFileSync = realAppend;                                    // 只插这一次
+  realAppend.call(fs, p, '{"id":"half-written-by-someone', 'utf8');  // 别人写到一半被杀
+  return realAppend.call(fs, p, data, ...rest);
+};
+try { appendRecord(raceFile, { id: 'mine', text: '必须完整' }); } finally { fs.appendFileSync = realAppend; }
+const mine = fs.readFileSync(raceFile, 'utf8').split('\n')
+  .some((l) => { try { return JSON.parse(l).id === 'mine'; } catch { return false; } });
+ok('12 追加时别人刚好留下半截行，新记录仍完整', mine, `新记录能完整解析=${mine}`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });

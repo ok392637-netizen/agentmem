@@ -638,9 +638,8 @@ fs.rmSync(PEND, { recursive: true, force: true });
 
 // ---- 28. scribe 中途被杀（停在第二段的模型调用里），重跑既不重复产出、也不重跑已做完的那段
 // 两件事分开断言，因为它们靠的是两样不同的东西：
-//   · 不重复 —— 靠确定性 id（第 29 条专测）；
-//   · 不重跑已做完的第一段 —— 靠「候选一落盘就存水位」。变异测试表明，只断言「不重复」时
-//     去掉增量存水位也照样通过（确定性 id 把重复兜住了），那这条就没在测它。所以数重跑的模型调用。
+//   · 不重复 —— 靠三步发布 + 开头对账（第 29、29b 条专测）；
+//   · 不重跑已做完的第一段 —— 靠发布时先存水位。只断言「不重复」的话，这条测不到它，所以数重跑的模型调用。
 // 先清掉 log 和索引：去重闸只看 log，桩的模板正文在库里积多了会把新候选当成「已记过」，
 // 那样这一条就测不到东西了。
 fs.rmSync(path.join(HOME, 'log'), { recursive: true, force: true });
@@ -709,6 +708,64 @@ ok('29b 存好水位没发布就被杀、会话又变长：旧的补发布，新
   code29b === 86 && staged29b === 1 && /补发布/.test(out29b) && t29b.length === 2 && hasA && hasB && calls().length === 1 && tmps() === 0,
   `注入点退出码 ${code29b}；留下 .tmp ${staged29b} 个；补发布=${/补发布/.test(out29b)}；`
   + `pending ${t29b.length} 条（应为 2），旧的在=${hasA}、新的在=${hasB}；重跑调模型 ${calls().length} 次（应为 1：只做新增的那段）`);
+
+// ---- 29c–29f. 读失败时整轮不跑：不删、不发布、不推进水位、不叫模型
+// Codex 第五轮复核注入复现的四条路径，原来都把读错误吞掉了：
+//   29c 对账读不了某个 .tmp → 当坏文件删掉 → 它的水位其实存过 → 窗口永久丢失
+//   29d 读不了水位表 → 当成空表 → 对账把已提交的候选当未提交删掉
+//   29e 对账列不出目录 → 跳过对账接着推进水位 → 旧 .tmp 以后被补发布 → 和重做的那条重复
+//   29f --init 读不了会话 → 水位记成 0 → 从头重扫 → 重复
+// 「对正常文件读出 EIO」在 Windows 上造不出来，用读失败注入点 AGENTMEM_FAULT。
+// 每条最后都去掉注入再跑一次，确认什么都没丢、也没多。
+const scribeWithReadFault = (fault, extra = []) => spawnSync(process.execPath, [CLI, 'scribe', ...extra], {
+  env: { ...autoEnv, AGENTMEM_FAULT: fault }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const markBytes = () => { try { return fs.readFileSync(path.join(HOME, 'scribemark.json'), 'utf8'); } catch { return ''; } };
+// 造一个「水位已存、还没改名」的 .tmp（29b 的那种状态），再追加一段新会话，让继续往下跑的 scribe 会叫模型。
+const stageCommitted = (tag) => {
+  fs.rmSync(PEND, { recursive: true, force: true });
+  fs.writeFileSync(MODE, 'accept', 'utf8');
+  fs.appendFileSync(CT_FILE, claudeTurn(`已提交的暂存${tag}`, ['Edit']), 'utf8');
+  scribeWithFault('scribe-after-mark');
+  fs.appendFileSync(CT_FILE, claudeTurn(`之后的新内容${tag}`, ['Write']), 'utf8');
+};
+const aborted = (r, before) => r.status !== 0 && calls().length === 0 && markBytes() === before && tmps() === 1 && jsons().length === 0;
+
+for (const [n, fault, what] of [['29c', 'reconcile-read', '对账读不了 .tmp'], ['29d', 'mark', '读不了水位表']]) {
+  stageCommitted(n);
+  const before = markBytes();
+  resetCalls();
+  const r = scribeWithReadFault(fault);
+  const stopped = aborted(r, before);
+  resetCalls();
+  memo(['scribe']);                                 // 去掉注入：旧的补发布、新的另起一条，各一条
+  const t = titlesNow();
+  ok(`${n} ${what}：整轮不跑，修好后一条不丢`, stopped && t.length === 2
+    && t.some((x) => x.includes(`已提交的暂存${n}`)) && t.some((x) => x.includes(`之后的新内容${n}`)),
+    `注入后退出码 ${r.status}（应非 0）、调模型 0 次、水位没动、.tmp 还在、没发布=${stopped}；`
+    + `去掉注入后 pending ${t.length} 条（应为 2：旧的补发布 + 新的）`);
+}
+
+// 29e 要的是「水位没存」的 .tmp：吞掉列目录错误时，这一轮会重做并推进水位，旧 .tmp 以后被补发布成重复。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.appendFileSync(CT_FILE, claudeTurn('列不出目录时不能接着推进水位', ['Edit']), 'utf8');
+scribeWithFault('scribe-after-stage');
+const before29e = markBytes();
+resetCalls();
+const r29e = scribeWithReadFault('reconcile-list');
+const stopped29e = r29e.status !== 0 && calls().length === 0 && markBytes() === before29e;
+memo(['scribe']);
+memo(['scribe']);                                   // 再跑一次：吞错误的旧逻辑会在这一轮把旧 .tmp 补发布出来
+const t29e = titlesNow().filter((x) => x.includes('列不出目录时不能接着推进水位'));
+ok('29e 对账列不出目录：整轮不跑，之后也不重复', stopped29e && t29e.length === 1 && tmps() === 0,
+  `注入后退出码 ${r29e.status}、调模型 ${calls().length} 次、水位没动=${markBytes() === before29e || '(之后已正常推进)'}；`
+  + `去掉注入跑两次后这段内容的候选 ${t29e.length} 条（应为 1），残留 .tmp ${tmps()} 个`);
+
+// 29f：--init 读不了会话 → 一个水位都不写就退出
+const before29f = markBytes();
+const r29f = scribeWithReadFault('init-read', ['--init']);
+ok('29f --init 读不了会话：不写水位、直接退出', r29f.status !== 0 && markBytes() === before29f,
+  `退出码 ${r29f.status}（应非 0）；水位表一个字节没动=${markBytes() === before29f}`);
 
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
 // 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。
