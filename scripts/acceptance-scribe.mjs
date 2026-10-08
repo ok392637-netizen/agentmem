@@ -6,7 +6,7 @@
 //
 // 但**桩会掩盖一类错误**：我的解析器和我的假数据可能一起错。
 // 所以第 9 条拿磁盘上真实的 transcript 跑提取器，不用假数据。
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -51,7 +51,32 @@ if (isReview) {
   // slow-review：拖慢审核，把「读候选 → 叫模型 → 写 log」之间的窗口撑开，
   // 好让并发测试真的撞上去。不拖的话两个进程很可能前后脚跑完，测不到竞态。
   if (mode === 'slow-review') { const t = Date.now(); while (Date.now() - t < 1500); }
-  const verdict = mode === 'reject'
+}
+// gate：真正的同步屏障。每次调用按进来的先后原子领号（ticket-1、ticket-2…，wx 创建），
+// 测试预先放了 hold-N 的那一号就写 entered-N 然后停住，直到测试删掉 hold-N。
+// 为什么不用上面那种「拖 1.5 秒」：Codex 复核指出那不是屏障 —— 慢机器上后来的进程可能
+// 根本没赶上窗口，测试照样通过，**假绿**。屏障让「谁停在哪、谁先醒」完全由测试决定。
+// gate 模式除了屏障，其余行为同 accept（scribe 照常产候选，review 判通过）。
+if (mode === 'gate') {
+  let n = 1;
+  for (;; n++) { try { fs.writeFileSync(${JSON.stringify(HOME)} + '/ticket-' + n, '', { flag: 'wx' }); break; } catch {} }
+  const hold = ${JSON.stringify(HOME)} + '/hold-' + n;
+  if (fs.existsSync(hold)) {
+    fs.writeFileSync(${JSON.stringify(HOME)} + '/entered-' + n, '');
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    const t = Date.now();
+    while (fs.existsSync(hold) && Date.now() - t < 120000) Atomics.wait(nap, 0, 0, 20);
+    // 等满还没被放行 = 测试自己写错了。**大声失败**，不能当作放行接着跑 ——
+    // Codex 第二轮复核指出：屏障到点自动放行，测试就可能在异常情况下静默通过。
+    if (fs.existsSync(hold)) { process.stderr.write('gate 超时：测试没有放行\\n'); process.exit(3); }
+  }
+}
+// reject-once：第一次审核判驳回、之后都判通过 —— 用来测「同一个 id 的两份候选不能一份驳回一份通过」。
+const rejectNow = mode === 'reject' || (mode === 'reject-once' && isReview && (() => {
+  try { fs.writeFileSync(${JSON.stringify(HOME)} + '/rejected-once', '', { flag: 'wx' }); return true; } catch { return false; }
+})());
+if (isReview) {
+  const verdict = rejectNow
     ? { accept: false, reason: '只是流水账，没有可复用的判据' }
     : { accept: true, reason: '忠实于源片段且给了具体判据' };
   process.stdout.write('先想一想……\\n' + JSON.stringify(verdict) + '\\n');
@@ -305,7 +330,8 @@ ok('14 缺「不落盘」开关时拒绝调模型', blocked,
 // 原先流程是「读 pending → 叫模型（30 秒）→ 写 log → 删文件」，那 30 秒里
 // 另一个进程会读到同一个候选。实测 auto.mjs 有两次运行相隔 1 秒，
 // 结果三条记忆各被写了两遍、id 完全相同。
-// 修法：先用原子改名把候选抢到手（rename 抢不到就抛 ENOENT），再叫模型。
+// 修法：最早是原子改名认领；2026-10-08 换成 writer 锁 —— 两个 review 根本不会同时跑，
+// 后到的那个直接让路（见第 22 条和 lib/scribe.mjs 的 cmdReview）。这条照样得过。
 fs.writeFileSync(MODE, 'accept', 'utf8');
 fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
 fs.appendFileSync(CT_FILE, claudeTurn('presence 用读时 TTL 过滤而不是定时清理任务', ['Write']), 'utf8');
@@ -346,6 +372,388 @@ ok('16 forget 撤回记错的记忆，日志只追加不改写',
   gone && afterLines === beforeLines + 1,
   `recall 已查不到「${victim.title.slice(0, 18)}」=${gone}；`
   + `日志 ${beforeLines} → ${afterLines} 行（+1 条墓碑，原记录留着）`);
+
+// ================================================================ 2026-10-08 那次事故的回归
+// claude CLI 掉了登录 → scribe 每次调用都失败 → 水位照推、会话永久跳过 → auto.log 一片绿。
+// 同期还挖出：锁接管不刷新（互斥失效）、被杀掉的 review 留下永远卡死的认领。
+const AUTO = path.join(REPO, 'bin', 'auto.mjs');
+const PEND = path.join(HOME, 'pending');
+const autoEnv = {
+  ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude',
+  AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+};
+// 直接跑 worker（--worker 跳过「甩到后台」那一步），这样能同步等它跑完。
+const autoWorker = () => execFileSync(process.execPath, [AUTO, '--worker', '--agent', 'claude'],
+  { env: autoEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+const autoLog = () => { try { return fs.readFileSync(path.join(HOME, 'auto.log'), 'utf8'); } catch { return ''; } };
+const waitFor = async (cond, ms = 15000) => {
+  const t = Date.now();
+  while (!cond() && Date.now() - t < ms) await new Promise((r) => setTimeout(r, 30));
+  return cond();
+};
+const claims = () => { try { return fs.readdirSync(PEND).filter((f) => f.endsWith('.claimed')); } catch { return []; } };
+const jsons = () => { try { return fs.readdirSync(PEND).filter((f) => f.endsWith('.json')); } catch { return []; } };
+
+// ---- 17. 模型调用失败必须在 auto.log 里看得见，且同一 agent 本轮熔断
+// 两段会话都有新内容；模型一挂，第一段失败后第二段不该再试（断网时每段都要等满超时）。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.rmSync(path.join(HOME, 'auto.log'), { force: true });
+const CT_FILE2 = path.join(CT, 'sess2.jsonl');
+fs.appendFileSync(CT_FILE, claudeTurn('模型挂了的时候水位不能推进', ['Edit']), 'utf8');
+fs.writeFileSync(CT_FILE2, claudeTurn('第二段会话也有可记的东西', ['Write']), 'utf8');
+fs.writeFileSync(MODE, 'crash', 'utf8');
+resetCalls();
+autoWorker();
+const log17 = autoLog();
+// 「模型炸了」是桩自己写进 stderr 的原因。只看到「调用失败」不够 —— 10-08 15:53 那次 claude
+// 失败（登录后 17 分钟）就是只记了「Command failed + 命令行」，事后完全查不出为什么。
+ok('17 模型调用失败在 auto.log 里看得见（含原因）+ 本轮熔断',
+  log17.includes('模型调用失败') && log17.includes('模型炸了') && /其中 1 次调用失败/.test(log17) && calls().length === 1,
+  `失败进了 auto.log=${log17.includes('模型调用失败')}；模型自己说的原因也在=${log17.includes('模型炸了')}；`
+  + `总结行带失败数=${/其中 \d+ 次调用失败/.test(log17)}；两段会话只试了 ${calls().length} 次（应为 1）`);
+
+// ---- 18. 模型恢复后，失败时没处理的会话被补扫 —— 一段都不能丢
+fs.writeFileSync(MODE, 'accept', 'utf8');
+resetCalls();
+memo(['scribe']);
+ok('18 模型恢复后两段会话都被补扫', calls().length === 2 && jsons().length === 2,
+  `恢复后调模型 ${calls().length} 次、产出候选 ${jsons().length} 条（都应为 2；旧逻辑水位已推进，会是 0）`);
+
+// ---------------------------------------------------------------- 第 19 条起的共用件
+// 这几条直接往 pending 里放候选，**不走 scribe**。第一版走了 scribe，结果有一条没产出候选、
+// `jsons()[0]` 是 undefined 直接崩了 —— 桩的正文是同一个模板，库里同类条目一多，新候选就被
+// ①层去重判成「已记过」。这几条测的是 review，不该被 scribe 的去重牵连。
+// plant 顺带清空 pending：旧代码上前一条失败留下的残留，曾让后面的 `waitFor` 被**立刻满足**，
+// 于是那几条在旧代码上「通过」了 —— 测的根本不是设计的场景。
+const plant = (title, { keep = false } = {}) => {
+  if (!keep) fs.rmSync(PEND, { recursive: true, force: true });
+  fs.mkdirSync(PEND, { recursive: true });
+  const id = crypto.randomUUID();
+  const q = `${title}：这是一段逐字出自会话的引证，用来让审核者有东西可看。`;
+  const p = path.join(PEND, `${id}.json`);
+  fs.writeFileSync(p, JSON.stringify({
+    id, ts: new Date().toISOString(), agent: 'claude', model: 'stub', source: 'planted.jsonl',
+    type: 'pitfall', title, text: `${title}。判据：进程被杀之后，下一个持锁的进程把它没做完的接着做完。`,
+    quotes: [q], excerpt: q,
+  }, null, 2), 'utf8');
+  return p;
+};
+// 屏障（见桩里的 gate 模式）：hold(n) 让第 n 个进来的模型调用停住，open(n) 放行。
+// **数模型调用看 ticket-N，不看 entered-N**：entered 只在设了 hold 的那一号才写，
+// 拿它判断「有没有第二次调用」是无效断言（Codex 第三轮复核实测：调了两次，entered-2 仍是 false）。
+const gate = {
+  reset: () => { for (const f of fs.readdirSync(HOME)) if (/^(ticket|hold|entered)-\d+$|^rejected-once$/.test(f)) fs.rmSync(path.join(HOME, f), { force: true }); },
+  hold: (n) => fs.writeFileSync(path.join(HOME, `hold-${n}`), ''),
+  open: (n) => fs.rmSync(path.join(HOME, `hold-${n}`), { force: true }),
+  entered: (n) => fs.existsSync(path.join(HOME, `entered-${n}`)),
+  called: (n) => fs.existsSync(path.join(HOME, `ticket-${n}`)),
+};
+const hoursAgo = (h) => new Date(Date.now() - h * 3600 * 1000);
+const exited = (child) => new Promise((r) => { if (child.exitCode !== null || child.signalCode !== null) r(); else child.once('exit', r); });
+// 这个 id 在 log/ 里有几条**完整、能解析**的记录。半截行不算 —— 判断标准和 review 自己的一致。
+const idCount = (id) => {
+  let n = 0;
+  let names = [];
+  try { names = fs.readdirSync(path.join(HOME, 'log')).filter((f) => f.endsWith('.jsonl')); } catch { return 0; }
+  for (const f of names) {
+    let text = '';
+    try { text = fs.readFileSync(path.join(HOME, 'log', f), 'utf8'); } catch { continue; }   // 第 27 条故意放了个读不了的
+    for (const l of text.split('\n')) {
+      try { if (JSON.parse(l).id === id) n += 1; } catch { /* 半截行 */ }
+    }
+  }
+  return n;
+};
+const rejectedHas = (id) => fs.existsSync(path.join(HOME, 'rejected', `${id}.json`));
+const idOf = (p) => JSON.parse(fs.readFileSync(p, 'utf8')).id;
+const reviewChild = () => spawn(process.execPath, [CLI, 'review'], { env: autoEnv, cwd: REPO, stdio: 'ignore' });
+// 带故障注入点跑一次 review：进程会在注入点直接退出（退出码 86），所以吞掉报错。
+const reviewWithFault = (fp) => {
+  try {
+    execFileSync(process.execPath, [CLI, 'review'], {
+      env: { ...autoEnv, AGENTMEM_FAILPOINT: fp }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return 0;
+  } catch (e) { return e.status; }
+};
+
+// ---- 19. 一阵触发同时撞上一把陈旧的旧式锁，只能有一个 worker 干活
+// 复现 Codex 找到的那串竞态：N 个进程都在任何人刷新之前读到旧时间 → N 个一起「接管」。
+// 真实触发里见过 1 秒 5 次（auto.log 08:53:49），所以就打 5 个。
+// auto.lock 目录是旧版留下的残骸（2 小时前）；新锁是命名管道，根本不看它。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+memo(['scribe']);                                   // 先把没扫的会话扫干净，worker 里的 scribe 就不会调模型
+const planted19 = plant('一阵触发里只能有一个人干活');  // 给 review 一条候选，让赢家停在屏障里
+const id19 = idOf(planted19);
+const LOCKP = path.join(HOME, 'auto.lock');
+fs.mkdirSync(LOCKP, { recursive: true });
+fs.utimesSync(LOCKP, hoursAgo(2), hoursAgo(2));
+fs.rmSync(path.join(HOME, 'auto.log'), { force: true });
+fs.writeFileSync(MODE, 'gate', 'utf8');
+gate.reset(); gate.hold(1);
+const burst = [1, 2, 3, 4, 5].map(() => pExec(process.execPath, [AUTO, '--worker', '--agent', 'claude'],
+  { env: autoEnv, cwd: REPO }).catch((e) => e));
+const in19 = await waitFor(() => gate.entered(1));
+const all19 = await waitFor(() => (autoLog().match(/已有一个 auto 在跑/g) || []).length >= 4, 20000);
+const second19 = gate.called(2);                    // 赢家还停在屏障里时，有没有别人叫了模型
+gate.open(1);
+await Promise.all(burst);
+const log19 = autoLog();
+const ran19 = (log19.match(/^\[review\]/gm) || []).length;
+const yielded19 = (log19.match(/已有一个 auto 在跑/g) || []).length;
+ok('19 一阵触发撞上陈旧锁，只有一个 worker 干活',
+  in19 && all19 && ran19 === 1 && yielded19 === 4 && !second19 && idCount(id19) === 1,
+  `5 个 worker 同时起：真正跑了 review 的 ${ran19} 个（应为 1），让路 ${yielded19} 个（应为 4）；`
+  + `赢家停在屏障里=${in19}；那期间别人也叫了模型=${second19}（应为 false）；进库 ${idCount(id19)} 次（应为 1）`);
+
+// ---- 20. 持锁的 worker 被强杀，下一个立刻能拿到锁，并把它没做完的那条做完
+// 旧的目录锁这里会让后来者等满 30 分钟：锁目录还在，时间是新的。
+// **A 的屏障在 B 跑的全程都不放开**（Codex 第三轮复核指出：原版先放行 A 再起 B，
+// A 底下的 review 要是没跟着死，提交的其实是 A，测试照样通过）。B 的模型调用领的是 2 号，不受阻拦；
+// B 做完之后才放开 1 号 —— 那时要是 A 还活着，它会再提交一次，进库次数就会变成 2。
+fs.rmSync(path.join(HOME, 'auto.log'), { force: true });
+const planted20 = plant('持锁的进程死了锁要立刻释放');
+const id20 = idOf(planted20);
+fs.writeFileSync(MODE, 'gate', 'utf8');
+gate.reset(); gate.hold(1);
+const A20 = spawn(process.execPath, [AUTO, '--worker', '--agent', 'claude'], { env: autoEnv, cwd: REPO, stdio: 'ignore' });
+const in20 = await waitFor(() => gate.entered(1));
+A20.kill();                                         // TerminateProcess：退出处理一行都不会跑
+await exited(A20);
+try { autoWorker(); } catch { /* B 的结局看日志和 log */ }
+const log20 = autoLog();
+const bCommitted = /通过 1/.test(log20) && !/已有一个 auto 在跑|让路/.test(log20);
+const afterB20 = idCount(id20);
+gate.open(1);                                       // 现在才放开 A 的屏障：A 要是没死，它会接着提交
+await new Promise((r) => setTimeout(r, 1500));
+ok('20 持锁的 worker 被强杀后，下一个立刻接手并做完', in20 && bCommitted && afterB20 === 1 && idCount(id20) === 1,
+  `A 停在屏障里=${in20}；A 被强杀后 B 拿到锁并提交=${bCommitted}；`
+  + `B 之后进库 ${afterB20} 次、放开 A 的屏障后 ${idCount(id20)} 次（都应为 1）`);
+
+// ---- 21. 旧版留下的认领（`.claimed`）不自动接回，但看得见
+// 上一版自动接回，理由是「拿到锁时还在的认领，主人一定死了」—— Codex 第三轮复核推翻：
+// 旧版 review 不拿这把锁，升级那一刻活着的旧进程就是反例（实测两边一起提交）。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const planted21 = plant('旧版留下的认领不自动接回');
+const id21 = idOf(planted21);
+fs.renameSync(planted21, `${planted21}.claimed`);
+const pend21 = memo(['pending']);
+const out21 = memo(['review']);
+ok('21 遗留认领不自动接回，但报出来', pend21.includes('遗留认领') && /没有自动接回/.test(out21)
+  && fs.existsSync(`${planted21}.claimed`) && idCount(id21) === 0,
+  `memo pending 列出=${pend21.includes('遗留认领')}；review 报出=${/没有自动接回/.test(out21)}；`
+  + `认领原样还在=${fs.existsSync(`${planted21}.claimed`)}；进库 ${idCount(id21)} 次（应为 0）`);
+
+// ---- 22. writer 锁：一个 review 正在跑时，另一个 review 和 scribe 都让路，不碰它的东西
+// 这一条替掉了原来测「认领」的三条：那三条测的都是**并发的** review 怎么协商，现在它们不会并发。
+// 只看输出里有没有「让路」不够（Codex 第三轮复核：让 scribe 忽略拿锁失败接着跑，输出里「让路」和
+// 「scribe 完成」同时出现，测试照样通过）。所以给 scribe 准备了新会话，并且要求：
+// 输出里**没有**「scribe 完成」，屏障期间**没有**第二次模型调用。
+fs.writeFileSync(MODE, 'gate', 'utf8');
+gate.reset(); gate.hold(1);
+const planted22 = plant('一个 review 在跑时别人都让路');
+const id22 = idOf(planted22);
+fs.appendFileSync(CT_FILE, claudeTurn('writer 锁在的时候 scribe 不许动', ['Edit']), 'utf8');
+const A22 = oneReview();
+const in22 = await waitFor(() => gate.entered(1));   // A 拿着 writer 锁、停在模型调用里
+const outB22 = memo(['review']);
+const outS22 = memo(['scribe']);
+const quiet22 = !gate.called(2) && fs.existsSync(planted22);
+gate.open(1);
+await A22;
+ok('22 review 在跑时别的 review/scribe 让路，一步都不走',
+  in22 && /让路/.test(outB22) && /让路/.test(outS22) && !/scribe 完成/.test(outS22) && quiet22 && idCount(id22) === 1,
+  `A 停在屏障里=${in22}；B(review) 让路=${/让路/.test(outB22)}；scribe 让路且没往下跑=${/让路/.test(outS22) && !/scribe 完成/.test(outS22)}；`
+  + `期间没有别的模型调用、A 的候选没被动=${quiet22}；进库 ${idCount(id22)} 次（应为 1）`);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+memo(['scribe']);                                   // 把刚才给 scribe 准备的那段会话处理掉，别留给后面的测试
+
+// ---- 23. review 被强杀：候选从没离开过 pending，下一个 review 接着审
+// 原来的认领机制下，这里会留一个永远没人管的 `.claimed`（就是那 10 个的来历）。
+fs.writeFileSync(MODE, 'gate', 'utf8');
+gate.reset(); gate.hold(1);
+const planted23 = plant('review 被杀了候选不能丢');
+const id23 = idOf(planted23);
+const A23 = reviewChild();
+const in23 = await waitFor(() => gate.entered(1));
+A23.kill();
+await exited(A23);
+gate.open(1);
+const still23 = fs.existsSync(planted23);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+memo(['review']);
+ok('23 review 被强杀后候选还在，下一个接着审', in23 && still23 && idCount(id23) === 1 && countDir('pending') === 0,
+  `A 停在屏障里=${in23}；A 被杀后候选仍在 pending=${still23}；下一个 review 审完进库 ${idCount(id23)} 次（应为 1）`);
+
+// ---- 24. 「写完 log、删候选之前」被杀：下次必须直接清理，**不能再审一遍**
+// Codex 第一轮复核找到的重复路径：不需要任何并发，在这两步之间被杀一次就够。用故障注入点真的杀在那里。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const planted24 = plant('写完结论但没来得及删候选');
+const id24 = idOf(planted24);
+const code24 = reviewWithFault('review-after-commit');
+const mid24 = idCount(id24) === 1 && fs.existsSync(planted24);
+resetCalls();
+const out24 = memo(['review']);
+ok('24 提交后被杀，下次只清理不重审', code24 === 86 && mid24 && idCount(id24) === 1 && calls().length === 0 && countDir('pending') === 0,
+  `注入点退出码 ${code24}（应为 86）；被杀时 log 已有、候选还在=${mid24}；`
+  + `下次调模型 ${calls().length} 次（应为 0），进库 ${idCount(id24)} 次（应为 1）；${(out24.match(/· [^\n]*/) || ['(没清理)'])[0].slice(0, 30)}`);
+
+// ---- 25. 驳回同理：「写完 rejected、删候选之前」被杀，下次换成会判通过的审核者也不能翻案
+fs.writeFileSync(MODE, 'reject', 'utf8');
+const planted25 = plant('驳回写完但没来得及删候选');
+const id25 = idOf(planted25);
+const code25 = reviewWithFault('review-after-commit');
+fs.writeFileSync(MODE, 'accept', 'utf8');
+resetCalls();
+memo(['review']);
+ok('25 驳回后被杀，下次不翻案', code25 === 86 && rejectedHas(id25) && idCount(id25) === 0 && calls().length === 0 && countDir('pending') === 0,
+  `注入点退出码 ${code25}；已驳回=${rejectedHas(id25)}；下次调模型 ${calls().length} 次（应为 0），进库 ${idCount(id25)} 次（应为 0）`);
+
+// ---- 26. log 只写了半行就被杀：那半行不算「已进库」，候选必须重审、完整地进库一次
+// Codex 第三轮复核：原来查子串，半截行 `{"id":"<uuid>",` 也算命中 → 删掉完整候选 → 丢失。
+// 另一半问题：下一条记录不能接在半截行后面（那样两条一起坏掉）。
+const planted26 = plant('log 写到一半被杀');
+const id26 = idOf(planted26);
+const code26 = reviewWithFault('review-torn-log');
+const torn26 = fs.readFileSync(path.join(HOME, 'log', 'claude.jsonl'), 'utf8');
+const tornTail = !torn26.endsWith('\n') && torn26.includes(id26);
+memo(['review']);
+ok('26 半截行不算进库，重审后完整进库一次', code26 === 86 && tornTail && idCount(id26) === 1 && countDir('pending') === 0,
+  `注入点留下了半截行=${tornTail}；重审后完整记录 ${idCount(id26)} 条（应为 1）；pending 剩 ${countDir('pending')}`);
+
+// ---- 27. 读不了 log 时不许往下走：判断不了「有没有结论」，就不能提交
+// Codex 第三轮复核：原来吞掉读错误当成「没结论」，实测同一个 id 进库两次。
+// 用一个叫 *.jsonl 的**目录**制造读失败（EISDIR）—— 在 Windows 上造 EIO 不现实，判据是同一条代码路径。
+const planted27 = plant('读不了 log 的时候不能提交');
+const id27 = idOf(planted27);
+const bogus27 = path.join(HOME, 'log', 'zz-unreadable.jsonl');
+fs.mkdirSync(bogus27, { recursive: true });
+resetCalls();
+const out27 = memo(['review']);
+const held27 = /留待重试 1/.test(out27) && fs.existsSync(planted27) && idCount(id27) === 0 && calls().length === 0;
+fs.rmSync(bogus27, { recursive: true, force: true });
+ok('27 读不了 log 时候选留在 pending，不提交', held27,
+  `留待重试=${/留待重试 1/.test(out27)}；候选还在=${fs.existsSync(planted27)}；进库 ${idCount(id27)} 次、调模型 ${calls().length} 次（都应为 0）`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 28. scribe 中途被杀（停在第二段的模型调用里），重跑既不重复产出、也不重跑已做完的那段
+// 两件事分开断言，因为它们靠的是两样不同的东西：
+//   · 不重复 —— 靠确定性 id（第 29 条专测）；
+//   · 不重跑已做完的第一段 —— 靠「候选一落盘就存水位」。变异测试表明，只断言「不重复」时
+//     去掉增量存水位也照样通过（确定性 id 把重复兜住了），那这条就没在测它。所以数重跑的模型调用。
+// 先清掉 log 和索引：去重闸只看 log，桩的模板正文在库里积多了会把新候选当成「已记过」，
+// 那样这一条就测不到东西了。
+fs.rmSync(path.join(HOME, 'log'), { recursive: true, force: true });
+fs.rmSync(path.join(HOME, 'index.sqlite'), { force: true });
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.writeFileSync(MODE, 'gate', 'utf8');
+gate.reset(); gate.hold(2);
+fs.appendFileSync(CT_FILE, claudeTurn('被杀之后重跑不能重复产出甲', ['Edit']), 'utf8');
+fs.appendFileSync(CT_FILE2, claudeTurn('被杀之后重跑不能重复产出乙', ['Write']), 'utf8');
+const S28 = spawn(process.execPath, [CLI, 'scribe'], { env: autoEnv, cwd: REPO, stdio: 'ignore' });
+const in28 = await waitFor(() => gate.entered(2), 60000);
+const first28 = jsons().length;
+S28.kill();
+await exited(S28);
+gate.open(2);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+resetCalls();
+memo(['scribe']);
+const rerunCalls28 = calls().length;
+const titles28 = jsons().map((f) => { try { return JSON.parse(fs.readFileSync(path.join(PEND, f), 'utf8')).title; } catch { return ''; } });
+const dupe28 = titles28.length !== new Set(titles28).size;
+ok('28 scribe 停在模型调用里被杀，重跑不重复、不重做', in28 && first28 === 1 && titles28.length === 2 && !dupe28 && rerunCalls28 === 1,
+  `被杀前已产出 ${first28} 条（应为 1）；重跑后共 ${titles28.length} 条（应为 2），有重复=${dupe28}；`
+  + `重跑调模型 ${rerunCalls28} 次（应为 1：只做没做完的那段）`);
+
+// ---- 29. 发布候选的三步之间被杀（一）：「写好 .tmp、还没存水位」
+// 发布顺序见 lib/scribe.mjs：写 .tmp → 存水位 → 改名。水位没存，这个窗口下次会重做，
+// 所以留下的 .tmp 必须作废 —— 不作废就是重做出来的那条和它重复。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const scribeWithFault = (fp) => {
+  try {
+    execFileSync(process.execPath, [CLI, 'scribe'], {
+      env: { ...autoEnv, AGENTMEM_FAILPOINT: fp }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    return 0;
+  } catch (e) { return e.status; }
+};
+const tmps = () => { try { return fs.readdirSync(PEND).filter((f) => f.endsWith('.json.tmp')).length; } catch { return 0; } };
+const titlesNow = () => jsons().map((f) => { try { return JSON.parse(fs.readFileSync(path.join(PEND, f), 'utf8')).title; } catch { return ''; } });
+fs.appendFileSync(CT_FILE, claudeTurn('写好临时文件还没存水位就被杀', ['Edit']), 'utf8');
+const code29 = scribeWithFault('scribe-after-stage');
+const staged29 = tmps();
+resetCalls();
+memo(['scribe']);
+ok('29 写好 .tmp、没存水位就被杀：作废它，重做出一条',
+  code29 === 86 && staged29 === 1 && calls().length === 1 && jsons().length === 1 && tmps() === 0,
+  `注入点退出码 ${code29}；被杀后留下 .tmp ${staged29} 个；重跑调模型 ${calls().length} 次（应为 1：水位没存得重做）；`
+  + `之后 pending ${jsons().length} 条（应为 1），残留 .tmp ${tmps()} 个（应为 0）`);
+
+// ---- 29b. 发布候选的三步之间被杀（二）：「存好水位、还没改名」，而且重跑之前会话又变长了
+// 水位已经越过这个窗口，它不会再被处理 —— 留下的 .tmp 必须补发布，不然这段内容就丢了。
+// 这正是 Codex 第四轮复核指出的丢失路径：上一版用「文件 + 窗口起点」当 id，会话变长后重跑出来的候选
+// 和已进库的那条同 id，被当成「已进库」删掉，多出来的那段永久丢失。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.appendFileSync(CT_FILE, claudeTurn('存好水位还没发布就被杀甲', ['Edit']), 'utf8');
+const code29b = scribeWithFault('scribe-after-mark');
+const staged29b = tmps();
+fs.appendFileSync(CT_FILE, claudeTurn('之后会话又多了一段乙', ['Write']), 'utf8');   // 重跑之前会话变长
+resetCalls();
+const out29b = memo(['scribe']);
+const t29b = titlesNow();
+const hasA = t29b.some((t) => t.includes('存好水位还没发布就被杀甲'));
+const hasB = t29b.some((t) => t.includes('之后会话又多了一段乙'));
+ok('29b 存好水位没发布就被杀、会话又变长：旧的补发布，新的另起一条',
+  code29b === 86 && staged29b === 1 && /补发布/.test(out29b) && t29b.length === 2 && hasA && hasB && calls().length === 1 && tmps() === 0,
+  `注入点退出码 ${code29b}；留下 .tmp ${staged29b} 个；补发布=${/补发布/.test(out29b)}；`
+  + `pending ${t29b.length} 条（应为 2），旧的在=${hasA}、新的在=${hasB}；重跑调模型 ${calls().length} 次（应为 1：只做新增的那段）`);
+
+// ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
+// 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const planted30 = plant('同一个 id 两份候选只能进库一次');
+fs.copyFileSync(planted30, planted30.replace(/\.json$/, '-copy.json'));
+const id30 = idOf(planted30);
+const out30 = memo(['review']);
+ok('30 同 id 两份候选只进库一次', idCount(id30) === 1 && countDir('pending') === 0,
+  `这个 id 进库 ${idCount(id30)} 次（应为 1）；pending 剩 ${countDir('pending')}；`
+  + `${(out30.match(/· [^\n]*清理[^\n]*/) || ['(第二份没被清理)'])[0].slice(0, 40)}`);
+
+// ---- 31. 同一个 id 的两份，第一份被驳回、第二份遇到会判通过的审核 —— 只能有一个结局
+// Codex 第三轮复核实测：原来 log 按 id 查、rejected 按文件名查，结果同一个 id 既通过又驳回。
+fs.writeFileSync(MODE, 'reject-once', 'utf8');
+gate.reset();
+const planted31 = plant('同一个 id 不能既驳回又通过');
+fs.copyFileSync(planted31, planted31.replace(/\.json$/, '-copy.json'));
+const id31 = idOf(planted31);
+memo(['review']);
+ok('31 同 id 两份：驳回之后不能再通过', rejectedHas(id31) && idCount(id31) === 0 && countDir('pending') === 0,
+  `已驳回=${rejectedHas(id31)}；进库 ${idCount(id31)} 次（应为 0）；pending 剩 ${countDir('pending')}`);
+
+// ---- 32. 读不出来的候选挪成 .corrupt 留给人看，**内容原样保留**，也不挡住别的候选
+const planted32 = plant('坏文件旁边的好候选照常审');
+const id32 = idOf(planted32);
+const bad32 = path.join(PEND, `${crypto.randomUUID()}.json`);
+const badBody = '{"id": "写到一半就断了';
+fs.writeFileSync(bad32, badBody, 'utf8');
+fs.writeFileSync(MODE, 'accept', 'utf8');
+memo(['review']);
+const pend32 = memo(['pending']);
+const kept32 = fs.existsSync(`${bad32}.corrupt`) && fs.readFileSync(`${bad32}.corrupt`, 'utf8') === badBody;
+ok('32 坏候选原样隔离，不挡别的', kept32 && idCount(id32) === 1 && pend32.includes('坏文件'),
+  `坏文件原样挪成 .corrupt=${kept32}；旁边的好候选进库 ${idCount(id32)} 次（应为 1）；memo pending 列出=${pend32.includes('坏文件')}`);
+
+// ---- 33. 会话结束的 hook 在任何可捕获的故障下都以 0 退出
+// Codex 第三轮复核实测：AGENTMEM_AGENT 超长 → 起后台 worker 时 spawn 同步抛 ENAMETOOLONG → hook 退出 1。
+fs.rmSync(path.join(HOME, 'auto.log'), { force: true });
+const r33 = spawnSync(process.execPath, [AUTO], {
+  env: { ...autoEnv, AGENTMEM_AGENT: 'a'.repeat(32700) }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+ok('33 hook 起不了 worker 也以 0 退出', r33.status === 0 && /起不了后台 worker/.test(autoLog()),
+  `退出码 ${r33.status}（应为 0）；auto.log 记下了原因=${/起不了后台 worker/.test(autoLog())}`);
+
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 console.log(`测试数据目录（未删，可查看）：${HOME}`);

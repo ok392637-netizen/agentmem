@@ -49,7 +49,7 @@ try {
   out = execFileSync('powershell.exe', [
     '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', WATCH,
     '-Node', process.execPath, '-Script', AUTO, '-Agent', 'claude',
-    '-Lock', path.join(HOME, 'auto.lock'), '-MaxSeconds', '90',
+    '-Running', path.join(HOME, 'auto.running'), '-MaxSeconds', '90',
   ], {
     env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_MODEL_CACHE: path.join(REAL, 'model-cache') },
     encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'],
@@ -59,7 +59,7 @@ try {
 }
 console.log(out.trim().split('\n').map((l) => `      ${l.trim()}`).join('\n'));
 
-const m = out.match(/RESULT\s+sawLock=(\w+)\s+newWindows=(\d+)\s+suspectForeground=(\d+)/);
+const m = out.match(/RESULT\s+sawWorker=(\w+)\s+newWindows=(\d+)\s+suspectForeground=(\d+)/);
 const log = fs.existsSync(path.join(HOME, 'auto.log')) ? fs.readFileSync(path.join(HOME, 'auto.log'), 'utf8') : '';
 // 两步都**真的跑成了**才算数：子进程根本没起来（ENOENT 之类）也是零窗口，那是假绿。
 const ranScribe = /\[scribe\] \d+s\n/.test(log);
@@ -67,7 +67,7 @@ const ranReview = /\[review\] \d+s\n/.test(log);
 
 const pass = !!m && m[1] === 'True' && m[2] === '0' && m[3] === '0' && ranScribe && ranReview;
 console.log(`${pass ? 'PASS' : 'FAIL'}  会话结束 hook 不弹窗、不抢焦点`);
-console.log(`      worker 拿过锁=${m ? m[1] : '?'} · 新窗口 ${m ? m[2] : '?'} 个 · 焦点被抢 ${m ? m[3] : '?'} 次`
+console.log(`      worker 真的跑过=${m ? m[1] : '?'} · 新窗口 ${m ? m[2] : '?'} 个 · 焦点被抢 ${m ? m[3] : '?'} 次`
   + ` · scribe 跑成=${ranScribe} · review 跑成=${ranReview}（标 * 的才算我们抢的焦点）`);
 if (!ranScribe || !ranReview) console.log(`      auto.log:\n${log.split('\n').map((l) => `        ${l}`).join('\n')}`);
 

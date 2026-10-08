@@ -2,7 +2,7 @@ param(
   [string]$Node = 'node',
   [string]$Script,
   [string]$Agent = 'claude',
-  [string]$Lock = "$env:USERPROFILE\.agentmem\auto.lock",
+  [string]$Running = "$env:USERPROFILE\.agentmem\auto.running",
   [int]$MaxSeconds = 120
 )
 # Window watcher: snapshot visible top-level windows, fire the trigger,
@@ -48,7 +48,7 @@ function Name($w) {
   if ($pr) { return $pr.ProcessName } else { return '(exited)' }
 }
 
-if (Test-Path $Lock) { Write-Output "ABORT: lock exists, another auto is running"; exit 2 }
+if (Test-Path $Running) { Write-Output "ABORT: $Running exists (a worker is running, or a killed one left it behind)"; exit 2 }
 
 $base = @{}
 foreach ($w in [WW]::Snap()) { $base[$w.Split('|')[0]] = 1 }
@@ -64,9 +64,9 @@ $newCount = 0
 $fgChanges = 0
 $suspect = 0
 $lastFg = $fg0
-$sawLock = $false
+$sawWorker = $false
 while (((Get-Date) - $t0).TotalSeconds -lt $MaxSeconds) {
-  if (Test-Path $Lock) { $sawLock = $true }
+  if (Test-Path $Running) { $sawWorker = $true }
   foreach ($w in [WW]::Snap()) {
     $h = $w.Split('|')[0]
     if (-not $base.ContainsKey($h) -and -not $seen.ContainsKey($h)) {
@@ -85,7 +85,7 @@ while (((Get-Date) - $t0).TotalSeconds -lt $MaxSeconds) {
     $lastFg = $fg
   }
   # worker done = it took the lock and released it again
-  if ($sawLock -and -not (Test-Path $Lock)) { break }
+  if ($sawWorker -and -not (Test-Path $Running)) { break }
   Start-Sleep -Milliseconds 80
 }
-Write-Output ("RESULT  sawLock={0}  newWindows={1}  suspectForeground={2}  foregroundChanges={3}  elapsed={4:N1}s" -f $sawLock, $newCount, $suspect, $fgChanges, ((Get-Date) - $t0).TotalSeconds)
+Write-Output ("RESULT  sawWorker={0}  newWindows={1}  suspectForeground={2}  foregroundChanges={3}  elapsed={4:N1}s" -f $sawWorker, $newCount, $suspect, $fgChanges, ((Get-Date) - $t0).TotalSeconds)

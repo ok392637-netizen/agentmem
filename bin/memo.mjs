@@ -17,6 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'libsql';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
+import { appendRecord, completeLines } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const LOG_DIR = path.join(ROOT, 'log');
@@ -331,7 +332,8 @@ async function syncIndex(db, { quiet = true } = {}) {
   const pending = [];
   for (const f of files) {
     if (!f.endsWith('.jsonl')) continue;
-    const lines = fs.readFileSync(path.join(LOG_DIR, f), 'utf8').split('\n').filter(l => l.trim());
+    // 只认完整的行：add 不加锁，读的这一刻可能有人正写到一半（见 lib/jsonl.mjs 的 completeLines）。
+    const lines = completeLines(fs.readFileSync(path.join(LOG_DIR, f), 'utf8'));
     const done = getMark.get(f)?.lines ?? 0;
     if (lines.length <= done) continue;
     for (const line of lines.slice(done)) {
@@ -406,7 +408,9 @@ function cmdAdd(agent, args) {
   };
 
   // 纯文件追加：不开 SQLite、不加锁。索引由 recall 惰性补齐。
-  fs.appendFileSync(path.join(LOG_DIR, `${agent}.jsonl`), `${JSON.stringify(rec)}\n`, 'utf8');
+  // 不拿 writer 锁是刻意的：agent 高频调它，不能被一个跑几分钟的 review 挡住。
+  // 代价是可能和 review 同时往同一个文件追加 —— appendRecord 会先隔开半截行。
+  appendRecord(path.join(LOG_DIR, `${agent}.jsonl`), rec);
   process.stdout.write(`已记录 ${rec.id}  [${rec.agent}] ${rec.title || rec.text.slice(0, 40)}\n`);
 }
 
@@ -422,8 +426,7 @@ function cmdForget(agent, args) {
     forget: target,
     reason: typeof args.reason === 'string' ? args.reason : '',
   };
-  fs.appendFileSync(path.join(LOG_DIR, `${agent}.jsonl`), `${JSON.stringify(rec)}
-`, 'utf8');
+  appendRecord(path.join(LOG_DIR, `${agent}.jsonl`), rec);
   process.stdout.write(`已墓碑 ${target}${rec.reason ? `（${rec.reason}）` : ''}
 `);
 }

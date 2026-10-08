@@ -146,6 +146,28 @@ const drift = Math.max(0, ...shared.map(id => Math.abs(rrSmall.get(id) - rrBig.g
 ok('9 精排分与批次无关', shared.length >= 3 && drift === 0,
   `池 6 与池 30 共有 ${shared.length} 条，最大分差 ${drift}（必须是 0 —— 分数得是 (查询,条目) 的纯函数）`);
 
+// ---- 10. 索引只认完整的行：别人正写到一半时建索引，那一行写完之后必须还能被索引到
+// `memo add` 刻意不拿锁（不能被跑几分钟的 review 挡住），所以「读的那一刻文件尾是半截行」是真实状态。
+// Codex 第三轮复核复现：原来把半截行也数进「已索引行数」，等它写完就再也不会被索引了。
+const logFile = path.join(HOME, 'log', 'alpha.jsonl');
+const late = { id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 'alpha', cwd: '', type: 'note',
+  title: '半截行补完之后仍然能被检索到的记录', text: '索引水位只认以换行结尾的完整行', tags: [] };
+const whole = `${JSON.stringify(late)}\n`;
+fs.appendFileSync(logFile, whole.slice(0, 40), 'utf8');   // 写到一半
+cli('alpha', ['recall', '随便查一下触发建索引']);
+fs.appendFileSync(logFile, whole.slice(40), 'utf8');      // 写完
+const found = cli('alpha', ['recall', '半截行补完之后', '--limit', '3']).includes('半截行补完之后仍然能被检索到');
+ok('10 正写到一半时建索引，写完后仍能检索到', found, `补完后检索到=${found}`);
+
+// ---- 11. 文件尾那一行能完整解析、只差最后的换行 —— 它是完整记录，索引必须认
+// JSON 对象的前缀不可能是合法 JSON，能解析就是写全了（写到换行之前被杀）。
+// Codex 第四轮复核：review 判断「已进库」时认它，索引却不认 —— 两边对「完整」的定义不一致。
+const tailRec = { id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 'alpha', cwd: '', type: 'note',
+  title: '只差最后一个换行的记录也要能检索到', text: '能完整解析的尾行就是完整记录', tags: [] };
+fs.appendFileSync(logFile, JSON.stringify(tailRec), 'utf8');   // 故意不写换行
+const found11 = cli('alpha', ['recall', '只差最后一个换行', '--limit', '3']).includes('只差最后一个换行的记录');
+ok('11 缺最后换行但能解析的尾行照样进索引', found11, `检索到=${found11}`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
 process.exit(results.every(r => r.pass) ? 0 : 1);
