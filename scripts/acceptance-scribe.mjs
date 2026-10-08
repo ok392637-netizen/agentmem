@@ -767,6 +767,45 @@ const r29f = scribeWithReadFault('init-read', ['--init']);
 ok('29f --init 读不了会话：不写水位、直接退出', r29f.status !== 0 && markBytes() === before29f,
   `退出码 ${r29f.status}（应非 0）；水位表一个字节没动=${markBytes() === before29f}`);
 
+// ---- 29g. dsh 的会话读不了时，--init 也必须退出 —— 不能被读取器内部吞掉、照样把水位记成 0
+// Codex 第六轮复核发现：第 29f 修的是外层，可 dsh 的读取器自己把读错误、解析错误都吞掉、返回空数组，
+// 外层收不到异常，水位还是 0。另起一个只有 claude + dsh 的临时库，免得改动主测试库的审核环。
+const HOME_G = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-dshinit-'));
+const DSH_DIR = path.join(HOME_G, 'dsh');
+fs.mkdirSync(DSH_DIR, { recursive: true });
+fs.writeFileSync(path.join(DSH_DIR, 'session-broken.json'), '{"record": {"rows": ', 'utf8');   // dsh 正重写到一半
+fs.writeFileSync(path.join(HOME_G, 'scribes.json'), JSON.stringify({
+  claude: { model: 'stub', format: 'claude', transcripts: [path.join(HOME_G, 'none', '*.jsonl')], run: runOf('claude') },
+  dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(DSH_DIR, '*.json')], run: ['node', STUB, 'dsh'] },
+}, null, 2), 'utf8');
+const r29g = spawnSync(process.execPath, [CLI, 'scribe', '--init'], {
+  env: { ...autoEnv, AGENTMEM_HOME: HOME_G }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const markWritten29g = fs.existsSync(path.join(HOME_G, 'scribemark.json'));
+ok('29g dsh 会话读不了：--init 退出、不写水位', r29g.status !== 0 && !markWritten29g,
+  `退出码 ${r29g.status}（应非 0）；写了水位表=${markWritten29g}（应为 false）`);
+fs.rmSync(HOME_G, { recursive: true, force: true });
+
+// ---- 29h. claude 正往会话里写最后一行时被扫到：半截行不能算进水位，写完之后要能被读到
+// 和 log 索引那边（core 第 10 条）是同一个缺陷：原来连半截行一起数，水位越过它，写完也再不会读到它。
+const markOf = (file) => {
+  const m = JSON.parse(fs.readFileSync(path.join(HOME, 'scribemark.json'), 'utf8'));
+  const k = Object.keys(m).find((x) => path.resolve(x) === path.resolve(file));
+  return k === undefined ? null : m[k];
+};
+const fullLines = (file) => fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter((l) => l.trim()).length;
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const [userLine, assistantLine] = claudeTurn('最后一行还没写完就被扫到', ['Edit']).split('\n');
+fs.appendFileSync(CT_FILE, `${userLine}\n${assistantLine.slice(0, 80)}`, 'utf8');   // 助手那行只写了一半
+memo(['scribe']);
+const whileHalf = markOf(CT_FILE);
+const expectHalf = fullLines(CT_FILE);
+fs.appendFileSync(CT_FILE, `${assistantLine.slice(80)}\n`, 'utf8');                 // 写完
+memo(['scribe']);
+const afterDone = markOf(CT_FILE);
+ok('29h 会话最后一行没写完：不算进水位，写完后读到', whileHalf === expectHalf && afterDone === expectHalf + 1,
+  `写到一半时水位 ${whileHalf}（应为 ${expectHalf}：不含半截行）；写完后水位 ${afterDone}（应为 ${expectHalf + 1}）`);
+
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
 // 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。
 fs.writeFileSync(MODE, 'accept', 'utf8');
