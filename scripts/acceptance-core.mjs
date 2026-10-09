@@ -7,7 +7,8 @@ import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 const run = promisify(execFile);
-const REPO = '~/dev/agentmem';
+// 按脚本自己的位置推算仓库：原来写死成主仓库的路径，在 worktree / 副本里跑时测的其实是主仓库的代码
+const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-test-'));
 // 模型缓存指向机器上那一份 —— 临时 HOME 每次都是空的，跟着它走会每跑一次验收重下 130MB 模型。

@@ -11,7 +11,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const REPO = '~/dev/agentmem';
+// 按脚本自己的位置推算仓库：原来写死成主仓库的路径，在 worktree / 副本里跑时测的其实是主仓库的代码
+const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-scribe-'));
 const CT = path.join(HOME, 'ct');   // 假 claude transcript 目录
@@ -44,6 +45,8 @@ fs.writeFileSync(${JSON.stringify(HOME)} + (isReview ? '/last-review.txt' : '/la
 // 每一次 scribe 调用的输入都追加留底：大窗口分段之后，要看「每一段都真的交给了模型」，只看最后一次不够
 if (!isReview) fs.appendFileSync(${JSON.stringify(HOME)} + '/all-scribe.txt', input + '\\n=====\\n', 'utf8');
 if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1); }
+// crash-gbk：像 cmd.exe 那样用 GBK 报错（「系统找不到指定的文件。」的 GBK 字节）
+if (mode === 'crash-gbk') { process.stderr.write(Buffer.from('CFB5CDB3D5D2B2BBB5BDD6B8B6A8B5C4CEC4BCFEA1A3', 'hex')); process.exit(1); }
 // crash-after-1：第一次调用正常，从第二次起都失败 —— 用来测「分段后第二段失败，水位只退回到第二段」
 if (mode === 'crash-after-1' && fs.readFileSync(${JSON.stringify(CALLS)}, 'utf8').split('\\n').filter(Boolean).length >= 2) {
   process.stderr.write('第二次起模型炸了\\n'); process.exit(1);
@@ -1114,6 +1117,16 @@ ok('29u 续做只做到原窗口终点：追加的内容另算，后面的文件
   `续做标记=${afterFirst29u}（应为原窗口终点 ${contEnd29u}）；续做那一轮调模型 ${calls29u} 次（应为 2：第一个文件 1 次 + 后面的文件 1 次）、`
   + `第一个文件水位停在原窗口终点=${markA29u === contEnd29u}、后面的文件做完了=${fileBDone}（旧逻辑是 false）；`
   + `再下一轮调模型 ${calls().length} 次（应为 0：追加的只读内容被预筛掉）`);
+
+// ---- 29v. 模型那边用 GBK 报错（cmd.exe 的「不是内部或外部命令」「系统找不到指定的文件」）：日志里要看得懂
+// 2026-10-09 真实库：WMI 起的 worker 找不到 codex.cmd，auto.log 里只有「退出码 1：���」，原因完全看不出来。
+fs.appendFileSync(CT_FILE, claudeTurn('模型报错是 GBK 编码时日志要看得懂', ['Edit']), 'utf8');
+fs.writeFileSync(MODE, 'crash-gbk', 'utf8');
+const r29v = spawnSync(process.execPath, [CLI, 'scribe'], { env: autoEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+memo(['scribe']);                                   // 把回退的那段做完，别留给后面
+ok('29v 模型用 GBK 报错：日志里解成中文，不是乱码', r29v.stderr.includes('系统找不到指定的文件'),
+  `stderr：${(r29v.stderr.match(/[^\n]*模型调用失败[^\n]*/) || ['（没有调用失败那行）'])[0].slice(0, 90)}`);
 
 // ---- 29q. codex 的同一条消息记了两次（response_item + item_completed）：不管切在哪，都只送一次
 // 第九轮复核：去重原来只在一次提取的范围内，切段之后两条记录分到两段，各送一遍模型，最后同文不同 id 两条都进了库。
