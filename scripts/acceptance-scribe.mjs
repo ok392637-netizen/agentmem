@@ -850,6 +850,18 @@ ok('29i 写完后被损坏的 .tmp 原样留着，不删', !!tmpName29i && kept2
   `原样挪成 .corrupt=${kept29i}；memo pending 列出=${pend29i.includes('坏文件')}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
+// ---- 29j. .tmp 能解析、但缺提交元数据（没有 sourceFile / window）：同样判断不了，同样不删
+// Codex 第八轮复核：29i 只堵了「解析不了」，「能解析但元数据无效」那条路上一版还是当成未提交删掉。
+fs.mkdirSync(PEND, { recursive: true });
+const bare29j = path.join(PEND, `${crypto.randomUUID()}.json.tmp`);
+const body29j = JSON.stringify({ id: 'no-window', title: '没有窗口信息的暂存', text: '能解析但缺元数据' });
+fs.writeFileSync(bare29j, body29j, 'utf8');
+memo(['scribe']);
+const kept29j = fs.existsSync(`${bare29j}.corrupt`) && fs.readFileSync(`${bare29j}.corrupt`, 'utf8') === body29j;
+ok('29j 缺提交元数据的 .tmp 原样留着，不删', kept29j && !fs.existsSync(bare29j),
+  `原样挪成 .corrupt=${kept29j}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
 // 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。
 fs.writeFileSync(MODE, 'accept', 'utf8');
