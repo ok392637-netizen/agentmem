@@ -91,6 +91,24 @@ ok('worker 经 WMI 起、拿到了宿主的环境变量', /detachprobe 触发，
 const leftovers = (() => { try { return fs.readdirSync(path.join(os.tmpdir(), 'agentmem-launch')).length; } catch { return 0; } })();
 ok('交接环境变量的临时文件被 worker 删掉', leftovers === 0, `%TEMP%\\agentmem-launch 里残留 ${leftovers} 个（应为 0：里面是完整环境变量，含 API key）`);
 
+// ---- 环境文件读不到：worker 不跑，在 --home 指的库里记一笔，不去碰默认的库
+// Codex 第十一轮复核：上一版读不到时用 WMI 给的默认环境接着跑 —— 少了 AGENTMEM_HOME 就写进另一个库。
+// 直接起 worker（不经 WMI），把用户目录指到一个临时目录，这样「默认的库」也是临时的、看得见有没有被碰。
+const HOME2 = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-envlost-'));
+const FAKE_PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-profile-'));
+const env2 = { ...process.env, USERPROFILE: FAKE_PROFILE, HOME: FAKE_PROFILE };
+delete env2.AGENTMEM_HOME;
+const r2 = spawnSync(process.execPath, [path.join(REPO, 'bin', 'auto.mjs'), '--worker', '--agent', 'envlost', '--via', 'wmi',
+  '--home', HOME2, '--agentmem-env', path.join(HOME2, 'no-such-env.json')], { env: env2, encoding: 'utf8', windowsHide: true, timeout: 60000 });
+const log2 = read(path.join(HOME2, 'auto.log'));
+const defaultTouched = fs.existsSync(path.join(FAKE_PROFILE, '.agentmem'));
+ok('环境文件读不到：worker 不跑、在指定的库里报出来、不碰默认的库',
+  r2.status === 0 && /读不到启动方交来的环境变量/.test(log2) && !/\[scribe\]/.test(log2) && !defaultTouched,
+  `退出码 ${r2.status}；指定的库里报出=${/读不到启动方交来的环境变量/.test(log2)}；没跑 scribe=${!/\[scribe\]/.test(log2)}；`
+  + `默认的库被碰了=${defaultTouched}（应为 false）`);
+fs.rmSync(HOME2, { recursive: true, force: true });
+fs.rmSync(FAKE_PROFILE, { recursive: true, force: true });
+
 console.log(`\n=== ${results.filter(Boolean).length}/${results.length} 通过 ===`);
 if (results.every(Boolean)) fs.rmSync(HOME, { recursive: true, force: true });
 else console.log(`测试数据目录（未删）：${HOME}`);

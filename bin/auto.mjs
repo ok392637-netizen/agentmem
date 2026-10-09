@@ -20,18 +20,27 @@ import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { holdLock } from '../lib/oslock.mjs';
 
+const argOf = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
+
 // ---- worker 的环境变量（见下面「脱离父进程」）：经 WMI 起的 worker 拿不到调用方的环境，
 // 启动方把完整环境写进一个临时文件，worker 第一件事读进来、删掉。必须在算 ROOT 之前（ROOT 取自 AGENTMEM_HOME）。
+// **读不到就不跑**（见下面 ENV_LOST）。上一版读不到时用 WMI 给的默认环境接着跑 —— Codex 第十一轮复核指出：
+// 少了代理，叫模型会失败；少了 AGENTMEM_HOME，worker 会去写另一个库（测试时就是写进真实的 ~/.agentmem）。
+// 参数名**不能叫 --env-file**：那是 node 自己的选项，node 24 写在脚本名后面也照样认 —— 文件不在就以退出码 9 直接退出，
+// 这里的代码一行都不跑、什么都不记；文件在就先被 node 当 dotenv 读一遍（验收 acceptance-detach 抓到的）。
+let ENV_LOST = null;
 {
-  const i = process.argv.indexOf('--env-file');
-  if (i > 0 && process.argv[i + 1]) {
-    const f = process.argv[i + 1];
-    try { Object.assign(process.env, JSON.parse(fs.readFileSync(f, 'utf8'))); } catch { /* 读不了就用自己的环境 */ }
+  const f = argOf('--agentmem-env');
+  if (f) {
+    try { Object.assign(process.env, JSON.parse(fs.readFileSync(f, 'utf8'))); } catch (e) {
+      ENV_LOST = String((e && (e.code || e.message)) || '?').split('\n')[0].slice(0, 60);
+    }
     try { fs.rmSync(f, { force: true }); } catch { /* 删不掉：下一次启动时按过期清理 */ }
   }
 }
 
-const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
+// 库的位置启动方也在命令行里给一份（--home，不是秘密）：环境文件读不到时，worker 仍然知道该往哪个库的日志里报错。
+const ROOT = argOf('--home') || process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
 const LOG = path.join(ROOT, 'auto.log');
 
@@ -86,7 +95,7 @@ function launchViaWmi(args) {
     }
     envFile = path.join(LAUNCH_DIR, `${crypto.randomUUID()}.json`);
     fs.writeFileSync(envFile, JSON.stringify(process.env), 'utf8');
-    const cmd = [process.execPath, import.meta.filename, ...args, '--env-file', envFile].map(quoteArg).join(' ');
+    const cmd = [process.execPath, import.meta.filename, ...args, '--agentmem-env', envFile].map(quoteArg).join(' ');
     const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_CREATE], {
       env: { ...process.env, AGENTMEM_LAUNCH_CMD: cmd }, encoding: 'utf8', windowsHide: true, timeout: 20000,
     });
@@ -112,7 +121,7 @@ if (!process.argv.includes('--worker')) {
   // spawn 会**同步抛**（Codex 第三轮复核实测：AGENTMEM_AGENT 超长 → ENAMETOOLONG → hook 退出 1）。
   // hook 非零退出就是记忆系统弄坏了会话收尾，所以包起来：起不来就记一笔、照样退出 0。
   const args = ['--worker', '--agent', AGENT];
-  const why = process.platform === 'win32' ? launchViaWmi([...args, '--via', 'wmi']) : '不是 Windows';
+  const why = process.platform === 'win32' ? launchViaWmi([...args, '--via', 'wmi', '--home', ROOT]) : '不是 Windows';
   if (why && why.unsure) {
     log(`\n===== ${stamp()} =====\n[注意] ${why.unsure}`);
   } else if (why) {
@@ -127,6 +136,13 @@ if (!process.argv.includes('--worker')) {
       log(`\n===== ${stamp()} =====\n[跳过] 起不了后台 worker：${String(e && e.message).split('\n')[0].slice(0, 120)}（之前：${why}）`);
     }
   }
+  process.exit(0);
+}
+
+// ---- 启动方交来的环境没读到：不跑（见文件开头）。日志写进 --home 指的那个库，不是默认的。
+if (ENV_LOST) {
+  log(`\n===== ${stamp()} =====\n[跳过] 读不到启动方交来的环境变量（${ENV_LOST}），这次不跑 —— `
+    + '用默认环境跑的话，少了代理叫模型会失败，少了 AGENTMEM_HOME 会写错库。');
   process.exit(0);
 }
 
@@ -168,7 +184,7 @@ process.on('exit', () => { try { fs.rmSync(RUNNING, { force: true }); } catch { 
 const STEP_TIMEOUT_MS = 30 * 60 * 1000;
 
 // 开头一行带上触发方和起法：10-09 那批「只有开头一行」的记录，事后只能靠时间去对是谁触发的。
-const VIA = (() => { const i = process.argv.indexOf('--via'); return i > 0 ? process.argv[i + 1] : '?'; })();
+const VIA = argOf('--via') || '?';
 log(`\n===== ${stamp()} =====  ${AGENT.slice(0, 40)} 触发，经 ${VIA} 起`);
 for (const step of ['scribe', 'review']) {
   const t0 = Date.now();
