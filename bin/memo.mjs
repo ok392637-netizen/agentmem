@@ -17,7 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'libsql';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
-import { appendRecord, completeLines } from '../lib/jsonl.mjs';
+import { appendVerified, completeLines } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const LOG_DIR = path.join(ROOT, 'log');
@@ -409,8 +409,10 @@ function cmdAdd(agent, args) {
 
   // 纯文件追加：不开 SQLite、不加锁。索引由 recall 惰性补齐。
   // 不拿 writer 锁是刻意的：agent 高频调它，不能被一个跑几分钟的 review 挡住。
-  // 代价是可能和 review 同时往同一个文件追加 —— appendRecord 会先隔开半截行。
-  appendRecord(path.join(LOG_DIR, `${agent}.jsonl`), rec);
+  // 代价是可能和 review 同时往同一个文件追加 —— 所以写完回读确认，没写完整就重写（见 lib/jsonl.mjs）。
+  let tries;
+  try { tries = appendVerified(path.join(LOG_DIR, `${agent}.jsonl`), rec); } catch (e) { die(String(e.message)); }
+  if (tries > 1) process.stderr.write('memo: 第一次没写完整（可能撞上了并发写入），已重写一次\n');
   process.stdout.write(`已记录 ${rec.id}  [${rec.agent}] ${rec.title || rec.text.slice(0, 40)}\n`);
 }
 
@@ -426,7 +428,7 @@ function cmdForget(agent, args) {
     forget: target,
     reason: typeof args.reason === 'string' ? args.reason : '',
   };
-  appendRecord(path.join(LOG_DIR, `${agent}.jsonl`), rec);
+  try { appendVerified(path.join(LOG_DIR, `${agent}.jsonl`), rec); } catch (e) { die(String(e.message)); }
   process.stdout.write(`已墓碑 ${target}${rec.reason ? `（${rec.reason}）` : ''}
 `);
 }

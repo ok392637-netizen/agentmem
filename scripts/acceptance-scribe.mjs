@@ -621,6 +621,20 @@ memo(['review']);
 ok('26 半截行不算进库，重审后完整进库一次', code26 === 86 && tornTail && idCount(id26) === 1 && countDir('pending') === 0,
   `注入点留下了半截行=${tornTail}；重审后完整记录 ${idCount(id26)} 条（应为 1）；pending 剩 ${countDir('pending')}`);
 
+// ---- 26b. 追加结论时被拆开（中间插进了别人的写入），但进程**正常返回** —— 不能删候选
+// 和第 26 条不同：那是进程被杀；这里进程活着、以为写成了。Node 的 appendFileSync 遇到短写会分几次写，
+// 中间能插进不拿锁的 memo add（Codex 第七轮复核用等价模型复现）。删候选不可逆，所以写完要回读确认。
+const planted26b = plant('结论被拆开写进 log');
+const id26b = idOf(planted26b);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+spawnSync(process.execPath, [CLI, 'review'], {
+  env: { ...autoEnv, AGENTMEM_FAULT: 'commit-torn' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const kept26b = fs.existsSync(planted26b) && idCount(id26b) === 0;
+memo(['review']);
+ok('26b 结论被拆开写进 log：候选留着，下次重审后完整进库一次', kept26b && idCount(id26b) === 1 && countDir('pending') === 0,
+  `拆开之后候选还在、log 里没有完整记录=${kept26b}；下次重审后完整记录 ${idCount(id26b)} 条（应为 1）`);
+
 // ---- 27. 读不了 log 时不许往下走：判断不了「有没有结论」，就不能提交
 // Codex 第三轮复核：原来吞掉读错误当成「没结论」，实测同一个 id 进库两次。
 // 用一个叫 *.jsonl 的**目录**制造读失败（EISDIR）—— 在 Windows 上造 EIO 不现实，判据是同一条代码路径。
@@ -786,8 +800,10 @@ ok('29g dsh 会话读不了：--init 退出、不写水位', r29g.status !== 0 &
   `退出码 ${r29g.status}（应非 0）；写了水位表=${markWritten29g}（应为 false）`);
 fs.rmSync(HOME_G, { recursive: true, force: true });
 
-// ---- 29h. claude 正往会话里写最后一行时被扫到：半截行不能算进水位，写完之后要能被读到
+// ---- 29h. claude 正往会话里写最后一行时被扫到：半截行不能算进水位，写完之后要**真的被读到**
 // 和 log 索引那边（core 第 10 条）是同一个缺陷：原来连半截行一起数，水位越过它，写完也再不会读到它。
+// 只比水位数字不够（Codex 第七轮复核：把新内容整个吞掉、照样推进水位，原版这条仍是绿的），
+// 所以助手那行里放一个独有的记号，断言写完之后模型真的收到了它。
 const markOf = (file) => {
   const m = JSON.parse(fs.readFileSync(path.join(HOME, 'scribemark.json'), 'utf8'));
   const k = Object.keys(m).find((x) => path.resolve(x) === path.resolve(file));
@@ -795,16 +811,44 @@ const markOf = (file) => {
 };
 const fullLines = (file) => fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter((l) => l.trim()).length;
 fs.writeFileSync(MODE, 'accept', 'utf8');
-const [userLine, assistantLine] = claudeTurn('最后一行还没写完就被扫到', ['Edit']).split('\n');
+const MARK_29H = '记号二九h：这一行写完之后必须被读到';
+const userLine = JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), cwd: 'C:\\x', message: { role: 'user', content: '最后一行还没写完就被扫到' } });
+const assistantLine = JSON.stringify({
+  type: 'assistant', timestamp: new Date().toISOString(),
+  message: { role: 'assistant', content: [{ type: 'text', text: `${MARK_29H}。${FILLER}` }, { type: 'tool_use', name: 'Edit', input: {} }] },
+});
 fs.appendFileSync(CT_FILE, `${userLine}\n${assistantLine.slice(0, 80)}`, 'utf8');   // 助手那行只写了一半
 memo(['scribe']);
 const whileHalf = markOf(CT_FILE);
 const expectHalf = fullLines(CT_FILE);
 fs.appendFileSync(CT_FILE, `${assistantLine.slice(80)}\n`, 'utf8');                 // 写完
+resetCalls();
+fs.rmSync(path.join(HOME, 'last-scribe.txt'), { force: true });
 memo(['scribe']);
 const afterDone = markOf(CT_FILE);
-ok('29h 会话最后一行没写完：不算进水位，写完后读到', whileHalf === expectHalf && afterDone === expectHalf + 1,
-  `写到一半时水位 ${whileHalf}（应为 ${expectHalf}：不含半截行）；写完后水位 ${afterDone}（应为 ${expectHalf + 1}）`);
+let seen29h = false;
+try { seen29h = fs.readFileSync(path.join(HOME, 'last-scribe.txt'), 'utf8').includes(MARK_29H); } catch { /* 模型没被叫到 */ }
+ok('29h 会话最后一行没写完：不算进水位，写完后模型真的读到它',
+  whileHalf === expectHalf && afterDone === expectHalf + 1 && calls().length === 1 && seen29h,
+  `写到一半时水位 ${whileHalf}（应为 ${expectHalf}：不含半截行）；写完后水位 ${afterDone}（应为 ${expectHalf + 1}）；`
+  + `写完后调模型 ${calls().length} 次（应为 1），模型收到了那一行的内容=${seen29h}`);
+
+// ---- 29i. .tmp 写完之后被损坏（解析不了）：不知道水位存没存，就不能删
+// Codex 第七轮复核：上一版认定「解析不了 = 写到一半 = 水位一定没存」并删掉它；可它也可能是写完、
+// 存完水位之后才被截断或误改 —— 删掉，这个窗口就永久漏了（注入复现）。现在原样挪成 .corrupt。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.appendFileSync(CT_FILE, claudeTurn('写完之后才被损坏的暂存', ['Edit']), 'utf8');
+scribeWithFault('scribe-after-mark');                    // 水位已存、.tmp 完整
+const tmpName29i = fs.readdirSync(PEND).find((f) => f.endsWith('.json.tmp'));
+const tmpPath29i = path.join(PEND, tmpName29i || 'missing');
+const damaged = fs.readFileSync(tmpPath29i, 'utf8').slice(0, -2);   // 截掉最后两个字节
+fs.writeFileSync(tmpPath29i, damaged, 'utf8');
+memo(['scribe']);
+const kept29i = fs.existsSync(`${tmpPath29i}.corrupt`) && fs.readFileSync(`${tmpPath29i}.corrupt`, 'utf8') === damaged;
+const pend29i = memo(['pending']);
+ok('29i 写完后被损坏的 .tmp 原样留着，不删', !!tmpName29i && kept29i && !fs.existsSync(tmpPath29i) && pend29i.includes('坏文件'),
+  `原样挪成 .corrupt=${kept29i}；memo pending 列出=${pend29i.includes('坏文件')}`);
+fs.rmSync(PEND, { recursive: true, force: true });
 
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
 // 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。

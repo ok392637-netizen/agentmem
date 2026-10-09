@@ -187,6 +187,21 @@ const mine = fs.readFileSync(raceFile, 'utf8').split('\n')
   .some((l) => { try { return JSON.parse(l).id === 'mine'; } catch { return false; } });
 ok('12 追加时别人刚好留下半截行，新记录仍完整', mine, `新记录能完整解析=${mine}`);
 
+// ---- 13. memo add 第一次被拆开写坏了，必须自己发现并重写 —— 不能打印「已记录」其实没记上
+// Node 的 appendFileSync 遇到短写会分几次写，中间可能插进别人的追加（Codex 第七轮复核）。
+// AGENTMEM_FAULT=add-torn-once 让第一次只落下半条。
+let out13 = ''; let code13 = 0;
+try {
+  out13 = execFileSync(process.execPath, [CLI, 'add', '--title', '第一次被拆开也要记上'], {
+    env: { ...env('alpha'), AGENTMEM_FAULT: 'add-torn-once' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+} catch (e) { code13 = e.status; }
+const id13 = (out13.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+const whole13 = id13 ? fs.readFileSync(logFile, 'utf8').split('\n')
+  .filter((l) => { try { return JSON.parse(l).id === id13; } catch { return false; } }).length : 0;
+ok('13 add 第一次被拆开时自己重写，完整记录正好一条', code13 === 0 && !!id13 && whole13 === 1,
+  `退出码 ${code13}；打印了「已记录」=${!!id13}；完整记录 ${whole13} 条（应为 1）`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
 process.exit(results.every(r => r.pass) ? 0 : 1);
