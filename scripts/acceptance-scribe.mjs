@@ -41,7 +41,13 @@ const input = fs.readFileSync(0, 'utf8');
 const isReview = input.includes('【待审记忆】');
 // 把两种调用各自收到的 prompt 落盘，供「审核者看到的源 == scribe 看到的窗口」那条断言比对
 fs.writeFileSync(${JSON.stringify(HOME)} + (isReview ? '/last-review.txt' : '/last-scribe.txt'), input, 'utf8');
+// 每一次 scribe 调用的输入都追加留底：大窗口分段之后，要看「每一段都真的交给了模型」，只看最后一次不够
+if (!isReview) fs.appendFileSync(${JSON.stringify(HOME)} + '/all-scribe.txt', input + '\\n=====\\n', 'utf8');
 if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1); }
+// crash-after-1：第一次调用正常，从第二次起都失败 —— 用来测「分段后第二段失败，水位只退回到第二段」
+if (mode === 'crash-after-1' && fs.readFileSync(${JSON.stringify(CALLS)}, 'utf8').split('\\n').filter(Boolean).length >= 2) {
+  process.stderr.write('第二次起模型炸了\\n'); process.exit(1);
+}
 if (mode === 'garbage') { process.stdout.write('我觉得吧，这个不太好说……没有 JSON。\\n'); process.exit(0); }
 if (mode === 'worthless' && !isReview) {
   process.stdout.write(JSON.stringify({ worth: false, type: '', title: '', text: '', quotes: [] }) + '\\n');
@@ -627,13 +633,19 @@ ok('26 半截行不算进库，重审后完整进库一次', code26 === 86 && to
 const planted26b = plant('结论被拆开写进 log');
 const id26b = idOf(planted26b);
 fs.writeFileSync(MODE, 'accept', 'utf8');
-spawnSync(process.execPath, [CLI, 'review'], {
+const r26b = spawnSync(process.execPath, [CLI, 'review'], {
   env: { ...autoEnv, AGENTMEM_FAULT: 'commit-torn' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
-const kept26b = fs.existsSync(planted26b) && idCount(id26b) === 0;
+// 必须真的走到「写坏了但正常返回」：退出码 0、log 里确实落下了半条、并且报出了回读失败。
+// 只看「候选还在」不够（Codex 第八轮复核：把故障分支改成追加之前就退出 1，原版这条照样通过）。
+const halfLanded = (() => {
+  try { return fs.readFileSync(path.join(HOME, 'log', 'claude.jsonl'), 'utf8').split('\n').some((l) => l.includes(id26b) && !(() => { try { JSON.parse(l); return true; } catch { return false; } })()); } catch { return false; }
+})();
+const kept26b = r26b.status === 0 && halfLanded && /回读不到完整记录/.test(r26b.stderr) && fs.existsSync(planted26b) && idCount(id26b) === 0;
 memo(['review']);
 ok('26b 结论被拆开写进 log：候选留着，下次重审后完整进库一次', kept26b && idCount(id26b) === 1 && countDir('pending') === 0,
-  `拆开之后候选还在、log 里没有完整记录=${kept26b}；下次重审后完整记录 ${idCount(id26b)} 条（应为 1）`);
+  `第一次退出码 ${r26b.status}（应为 0）、落下了半条=${halfLanded}、报出回读失败=${/回读不到完整记录/.test(r26b.stderr)}、`
+  + `候选还在=${fs.existsSync(planted26b) || idCount(id26b) === 1}；下次重审后完整记录 ${idCount(id26b)} 条（应为 1）`);
 
 // ---- 27. 读不了 log 时不许往下走：判断不了「有没有结论」，就不能提交
 // Codex 第三轮复核：原来吞掉读错误当成「没结论」，实测同一个 id 进库两次。
@@ -860,6 +872,56 @@ memo(['scribe']);
 const kept29j = fs.existsSync(`${bare29j}.corrupt`) && fs.readFileSync(`${bare29j}.corrupt`, 'utf8') === body29j;
 ok('29j 缺提交元数据的 .tmp 原样留着，不删', kept29j && !fs.existsSync(bare29j),
   `原样挪成 .corrupt=${kept29j}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 29k. 积压超过一次能喂的上限：每一段都要真的交给模型，不能只喂最后 24000 字
+// Codex 第七、八轮复核：原来只取窗口尾部 24000 字，水位却越过整个窗口 —— 长时间断线攒下的积压，
+// 前面那部分从来没被看过就被标成看完了（第八轮实测：追加超过 24000 字后，原来那段再也进不了模型）。
+// 开头和结尾各放一个独有记号，两个都得出现在模型收到的输入里。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+const EARLY = '记号二九k甲：积压最前面的这段也必须被模型看到';
+const LATE = '记号二九k乙：积压最后面的这段';
+const bigText = FILLER.repeat(26);                       // 每行约 6000 字
+const backlog = [
+  JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), cwd: 'C:\\x', message: { role: 'user', content: EARLY } }),
+  ...[1, 2, 3, 4, 5].map((n) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text: `第${n}段。${bigText}` }] } })),
+  JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text: `${LATE}。${FILLER}` }, { type: 'tool_use', name: 'Edit', input: {} }] } }),
+];
+fs.appendFileSync(CT_FILE, `${backlog.join('\n')}\n`, 'utf8');
+fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
+resetCalls();
+memo(['scribe']);
+let fed29k = '';
+try { fed29k = fs.readFileSync(path.join(HOME, 'all-scribe.txt'), 'utf8'); } catch { /* 一次都没叫模型 */ }
+const atEnd29k = markOf(CT_FILE) === fullLines(CT_FILE);
+ok('29k 积压超过上限：分段喂，开头那段也进了模型', fed29k.includes(EARLY) && fed29k.includes(LATE) && calls().length >= 2 && atEnd29k,
+  `开头的记号进了模型=${fed29k.includes(EARLY)}；结尾的记号进了模型=${fed29k.includes(LATE)}；`
+  + `调模型 ${calls().length} 次（应 ≥2：分了段）；水位推到会话末尾=${atEnd29k}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 29l. 分段之后第二段调用失败：水位只退回到第二段的起点，第一段的结果保住、下次不重做
+// 退回到整个窗口的起点也「不丢」，但第一段要重跑一遍模型、可能再产一条重复的候选。
+const big2 = [
+  JSON.stringify({ type: 'user', timestamp: new Date().toISOString(), cwd: 'C:\\x', message: { role: 'user', content: '分段后第二段失败的积压' } }),
+  ...[1, 2, 3, 4, 5].map((n) => JSON.stringify({ type: 'assistant', timestamp: new Date().toISOString(),
+    message: { role: 'assistant', content: [{ type: 'text', text: `第${n}段。${bigText}` }, { type: 'tool_use', name: 'Edit', input: {} }] } })),
+];
+fs.appendFileSync(CT_FILE, `${big2.join('\n')}\n`, 'utf8');
+const before29l = markOf(CT_FILE);
+fs.writeFileSync(MODE, 'crash-after-1', 'utf8');
+resetCalls();
+memo(['scribe']);
+const mid29l = markOf(CT_FILE);                                   // 第一段做完、第二段失败之后
+fs.writeFileSync(MODE, 'accept', 'utf8');
+resetCalls();
+memo(['scribe']);
+const rerun29l = calls().length;
+ok('29l 第二段失败：水位停在第二段起点，下次只做剩下的', mid29l > before29l && mid29l < fullLines(CT_FILE) && rerun29l === 1
+  && markOf(CT_FILE) === fullLines(CT_FILE),
+  `失败后水位 ${mid29l}（应在 ${before29l} 和 ${fullLines(CT_FILE)} 之间：第一段保住了）；`
+  + `恢复后重跑调模型 ${rerun29l} 次（应为 1：只做第二段）；最终水位到末尾=${markOf(CT_FILE) === fullLines(CT_FILE)}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
