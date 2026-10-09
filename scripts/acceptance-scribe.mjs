@@ -875,6 +875,7 @@ const variants29j = [
   ['缺 window', { ...good29j, window: undefined }],
   ['window 键名写错', (() => { const { window: w, ...rest } = good29j; return { ...rest, windoW: w }; })()],
   ['window 终点不是整数', { ...good29j, window: [0, 1.5] }],
+  ['window 起点不是整数', { ...good29j, window: [0.5, 1] }],
   ['window 起点不小于终点', { ...good29j, window: [1, 1] }],
   ['sourceFile 是空串', { ...good29j, sourceFile: '' }],
   ['源会话不在扫描范围里', { ...good29j, sourceFile: path.join(HOME, 'gone', 'deleted.jsonl'), window: [0, 999999] }],
@@ -887,7 +888,7 @@ const variants29j = [
 memo(['scribe']);
 const bad29j = variants29j.filter(({ p, body }) => !(fs.existsSync(`${p}.corrupt`)
   && fs.readFileSync(`${p}.corrupt`, 'utf8') === body && !fs.existsSync(p) && !fs.existsSync(p.slice(0, -'.tmp'.length))));
-ok('29j 元数据无效的 .tmp（七种各一个）全部原样留着，不删也不发布', bad29j.length === 0 && jsons().length === 0,
+ok('29j 元数据无效的 .tmp（八种各一个）全部原样留着，不删也不发布', bad29j.length === 0 && jsons().length === 0,
   `没被原样隔离的：${bad29j.map((v) => v.what).join('、') || '无'}；被发布出来的 ${jsons().length} 条（应为 0）`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
@@ -917,11 +918,12 @@ const fedPrompts = () => {
   return all.split('\n=====\n').filter((x) => x.includes('【会话片段】')).map((x) => x.split('【会话片段】\n')[1] || '');
 };
 const fed29k = fedPrompts();
-const spread29k = [0, 1, 2, 3, 4, 5, 6].map((n) => fed29k.filter((x) => x.includes(mark29k(n))).length);
+// 数的是**出现次数**：只数「包含它的段数」的话，同一段里一行出现两次照样是 1（Codex 第十轮复核）
+const spread29k = [0, 1, 2, 3, 4, 5, 6].map((n) => fed29k.reduce((c, x) => c + x.split(mark29k(n)).length - 1, 0));
 const maxLen29k = Math.max(0, ...fed29k.map((x) => x.length));
 const atEnd29k = markOf(CT_FILE) === fullLines(CT_FILE);
 ok('29k 积压超过上限：每一行恰好进一段，每段不超过上限', spread29k.every((c) => c === 1) && fed29k.length >= 2 && maxLen29k <= 24000 && atEnd29k,
-  `7 行各自出现在几段里：${spread29k.join(',')}（都应为 1）；分了 ${fed29k.length} 段（应 ≥2），最长一段 ${maxLen29k} 字（应 ≤24000）；`
+  `7 行各自在模型输入里出现几次：${spread29k.join(',')}（都应为 1）；分了 ${fed29k.length} 段（应 ≥2），最长一段 ${maxLen29k} 字（应 ≤24000）；`
   + `水位推到会话末尾=${atEnd29k}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
@@ -1050,18 +1052,68 @@ appendLines(CT_FILE, [
 fs.writeFileSync(MODE, 'worthless', 'utf8');
 resetCalls();
 const before29p = markOf(CT_FILE);
-const r29p = spawnSync(process.execPath, [CLI, 'scribe'], {
-  env: { ...autoEnv, AGENTMEM_SCRIBE_MAX_CALLS: '2' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+const capped = (n) => spawnSync(process.execPath, [CLI, 'scribe'], {
+  env: { ...autoEnv, AGENTMEM_SCRIBE_MAX_CALLS: String(n) }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
+const r29p = capped(2);
 const calls29pFirst = calls().length;
 const mid29p = markOf(CT_FILE);
 const cont29p = contOf(CT_FILE);
 resetCalls();
 memo(['scribe']);
-ok('29p 到了调用上限：停在段的起点，下一轮只做剩下的', r29p.status === 0 && /调用上限/.test(r29p.stdout) && calls29pFirst === 2
-  && mid29p === before29p + 4 && cont29p === fullLines(CT_FILE) && calls().length === 1 && markOf(CT_FILE) === fullLines(CT_FILE),
-  `上限 2：调模型 ${calls29pFirst} 次、总结行报出上限=${/调用上限/.test(r29p.stdout)}、水位 ${mid29p}（应为 ${before29p + 4}）、`
-  + `续做标记=${cont29p}；下一轮调模型 ${calls().length} 次（应为 1：第三段没有写操作也照做）`);
+const calls29pSecond = calls().length;
+// 重问也算调用（Codex 第十轮复核：上一版只在段开头查上限，重问那次不查，上限 20 实际可能 21）。
+// fabricate 模式每段都要重问一次：上限 3 时第一段 2 次、第二段第 1 次，第二段的重问必须被拦下。
+appendLines(CT_FILE, [
+  userL('重问预算甲：引证编造'), asstL(`甲。${FILLER.repeat(70)}`, ['Edit']),
+  userL('重问预算乙：重问也要算数'), asstL(`乙。${FILLER.repeat(70)}`),
+]);
+const before29p2 = markOf(CT_FILE);
+fs.writeFileSync(MODE, 'fabricate', 'utf8');
+resetCalls();
+const r29p2 = capped(3);
+const calls29pRetry = calls().length;
+const mid29p2 = markOf(CT_FILE);
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+memo(['scribe']);                                   // 把剩下的做完，别留给后面的测试
+ok('29p 到了调用上限（重问也算）：停在段的起点，下一轮只做剩下的', r29p.status === 0 && /调用上限/.test(r29p.stdout) && calls29pFirst === 2
+  && mid29p === before29p + 4 && cont29p === before29p + 6 && calls29pSecond === 1
+  && /调用上限/.test(r29p2.stdout) && calls29pRetry === 3 && mid29p2 === before29p2 + 2,
+  `上限 2：调模型 ${calls29pFirst} 次、报出上限=${/调用上限/.test(r29p.stdout)}、水位 ${mid29p}（应为 ${before29p + 4}）、`
+  + `续做标记=${cont29p}（应为 ${before29p + 6}）；下一轮调模型 ${calls29pSecond} 次（应为 1：第三段没有写操作也照做）；`
+  + `每段都重问时上限 3：调模型 ${calls29pRetry} 次（应为 3，旧逻辑 4）、水位停在第二段起点=${mid29p2 === before29p2 + 2}`);
+
+// ---- 29u. 续做只做到原窗口的终点：之后追加的内容当新窗口，后面的文件不被饿死
+// Codex 第十轮复核：续做的终点每轮延到当前末尾 —— 一直在追加的会话永远处在续做里、每轮都不预筛，
+// 按家算的上限又让后面的文件永远轮不到（上限 2、连续 5 轮追加只读内容，第一个文件水位 2/4/6/8/10，后面的文件始终 0）。
+appendLines(CT_FILE, [
+  userL('续做终点甲：只有这段动过东西'), asstL(`甲。${FILLER.repeat(70)}`, ['Edit']),
+  userL('续做终点乙：只读'), asstL(`乙。${FILLER.repeat(70)}`),
+  userL('续做终点丙：只读'), asstL(`丙。${FILLER.repeat(70)}`),
+]);
+const contEnd29u = fullLines(CT_FILE);
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+resetCalls();
+capped(2);                                          // 做两段，第三段留给续做
+const afterFirst29u = contOf(CT_FILE);
+appendLines(CT_FILE, [                              // 续做之前，第一个文件又追加了两段只读内容
+  userL('续做终点丁：之后追加的只读'), asstL(`丁。${FILLER.repeat(70)}`),
+  userL('续做终点戊：之后追加的只读'), asstL(`戊。${FILLER.repeat(70)}`),
+]);
+fs.appendFileSync(CT_FILE2, claudeTurn('续做终点：排在后面的文件也要轮到', ['Edit']), 'utf8');
+resetCalls();
+capped(2);
+const calls29u = calls().length;
+const markA29u = markOf(CT_FILE);
+const fileBDone = markOf(CT_FILE2) === fullLines(CT_FILE2);
+resetCalls();
+memo(['scribe']);                                   // 追加的那两段是新窗口：没有写操作，预筛掉，不叫模型
+ok('29u 续做只做到原窗口终点：追加的内容另算，后面的文件照样轮到',
+  afterFirst29u === contEnd29u && calls29u === 2 && markA29u === contEnd29u && fileBDone
+  && calls().length === 0 && markOf(CT_FILE) === fullLines(CT_FILE) && contOf(CT_FILE) === null,
+  `续做标记=${afterFirst29u}（应为原窗口终点 ${contEnd29u}）；续做那一轮调模型 ${calls29u} 次（应为 2：第一个文件 1 次 + 后面的文件 1 次）、`
+  + `第一个文件水位停在原窗口终点=${markA29u === contEnd29u}、后面的文件做完了=${fileBDone}（旧逻辑是 false）；`
+  + `再下一轮调模型 ${calls().length} 次（应为 0：追加的只读内容被预筛掉）`);
 
 // ---- 29q. codex 的同一条消息记了两次（response_item + item_completed）：不管切在哪，都只送一次
 // 第九轮复核：去重原来只在一次提取的范围内，切段之后两条记录分到两段，各送一遍模型，最后同文不同 id 两条都进了库。
@@ -1097,30 +1149,45 @@ ok('29q codex 同一条消息的两条记录：段内、跨段、跨窗口都只
   + `答的那条在下一个窗口里又送了一次=${aAgain}（应为 false）；新问题送了=${q2Seen}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
-// ---- 29r. 同一件事在一轮里产出两次：第二条要被挡掉，不能两条都进 pending
-// 第九轮复核：去重原来只查已进库的 log，看不见 pending —— 审核前同一件事可以有两条候选、各自被放行。
-// 桩的 dup 模式不管输入是什么都吐同一条，两段会话各给一次。
+// ---- 29r. 没审过的候选不能拿来压新候选
+// 上一版（第九轮之后）去重同时比对 pending，Codex 第十轮复核推翻：旧窗口产了一条引证很弱的候选，新窗口给出同一件事的
+// 强引证，被判「已记过」、水位越过；之后弱的那条被驳回，强的那条再也没有机会（最终 log 0、pending 0）。
+// 现在去重只看已进库的。桩的 dup 模式不管输入是什么都吐同一条；两段会话先后各产一条，审核先驳回一条、再通过另一条。
 fs.writeFileSync(MODE, 'dup', 'utf8');
-fs.appendFileSync(CT_FILE, claudeTurn('同一件事第一次', ['Edit']), 'utf8');
-fs.appendFileSync(CT_FILE2, claudeTurn('同一件事第二次', ['Edit']), 'utf8');
-const out29r = memo(['scribe']);
-ok('29r 同一轮里重复的候选只留一条', jsons().length === 1 && /已记过/.test(out29r),
-  `pending ${jsons().length} 条（应为 1）；第二条被挡下=${/已记过/.test(out29r)}`);
+fs.appendFileSync(CT_FILE, claudeTurn('同一件事第一次：弱引证', ['Edit']), 'utf8');
+memo(['scribe']);
+const first29r = jsons().length;
+fs.appendFileSync(CT_FILE2, claudeTurn('同一件事第二次：强引证', ['Edit']), 'utf8');
+memo(['scribe']);
+const both29r = jsons().length;
+const logBefore29r = countLog('claude');
+fs.writeFileSync(MODE, 'reject-once', 'utf8');
+gate.reset();
+memo(['review']);
+ok('29r 没审过的候选不压新候选：一条被驳回，另一条照样进库', first29r === 1 && both29r === 2
+  && countLog('claude') === logBefore29r + 1 && countDir('pending') === 0,
+  `第一次 pending ${first29r} 条；第二次 ${both29r} 条（应为 2，旧逻辑被判「已记过」只剩 1）；`
+  + `审核驳回一条之后进库 ${countLog('claude') - logBefore29r} 条（应为 1，旧逻辑 0）`);
 fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
-// ---- 29s. 单独一行就超过上限：只能截断，但必须报出来
+// ---- 29s. 单独一行就超过上限：只能截断，但必须报出来（报对文件、报对行号）
 // 唯一还会丢内容的情况（README 已知边界）。第九轮复核：运行中没有任何诊断，水位照常越过。
+const lines29s = fullLines(CT_FILE);
 fs.appendFileSync(CT_FILE, `${userL('超长单行')}\n${asstL(`超长。${'长'.repeat(30000)}`, ['Edit'])}\n`, 'utf8');
 const r29s = spawnSync(process.execPath, [CLI, 'scribe'], { env: autoEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
-ok('29s 单独一行超过上限：截断并在 stderr 报出', /单独就有 \d+ 字/.test(r29s.stderr),
-  `报出=${/单独就有 \d+ 字/.test(r29s.stderr)}：${(r29s.stderr.match(/[^\n]*单独就有[^\n]*/) || ['无'])[0].slice(0, 60)}`);
+const want29s = `${path.basename(CT_FILE)} 第 ${lines29s + 2} 行单独就有`;
+ok('29s 单独一行超过上限：截断并在 stderr 报出文件和行号', r29s.stderr.includes(want29s),
+  `应报「${want29s}」；实际：${(r29s.stderr.match(/[^\n]*单独就有[^\n]*/) || ['无'])[0].slice(0, 70)}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
-// ---- 29t. dsh：新的一轮、还没结束的一轮、旧切法留下的水位
+// ---- 29t. dsh：真实尺寸的新轮次、还没结束的一轮、旧切法留下的水位
 // 第九轮复核（严重，旧缺陷）：dsh 的伪行是 [首条, 各轮…, 待办, 动过]，新的一轮插在「待办、动过」前面，
 // 扫过一次之后再多一轮，slice(水位) 只剩「动过」—— 新的一轮从来没送进模型、水位却越过了它。
-// 另起一个只有 dsh 的临时库。
+// 第十轮复核：上一版这条用了远超真实的轮次长度，遮住了两个严重问题：
+//   · 真实 dsh 的轮次概要提问截断到 50 字、回答 120 字，单独一轮最多 177 字，不足 200 字被越过（永远看不到）；
+//   · 旧水位换算「旧切法下现在的长度」—— dsh 每轮开始清空待办，长度不变而多了一轮，那一轮被越过。
+// 所以轮次都按真实上限截断。另起一个只有 dsh 的临时库。
 const HOME_D = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-dsh-'));
 const DSH_D = path.join(HOME_D, 'dsh');
 fs.mkdirSync(DSH_D, { recursive: true });
@@ -1129,65 +1196,89 @@ fs.writeFileSync(path.join(HOME_D, 'scribes.json'), JSON.stringify({
   dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(DSH_D, '*.json')], run: ['node', STUB, 'dsh'] },
 }, null, 2), 'utf8');
 const dshEnv = { ...autoEnv, AGENTMEM_HOME: HOME_D };
-const dshScribe = (extra = []) => execFileSync(process.execPath, [CLI, 'scribe', ...extra], { env: dshEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
-// turns: [{ prompt, response }]；open = 还没结束的那一轮的 seq（turnBoundary.openTurnStartSeq）
-const dshWrite = (file, turns, open = null) => fs.writeFileSync(file, JSON.stringify({ record: {
+const dshScribe = (extra = [], env = {}) => spawnSync(process.execPath, [CLI, 'scribe', ...extra],
+  { env: { ...dshEnv, ...env }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+// 真实 dsh 的截断：末尾带 …
+const cut = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+const T = (k) => ({
+  full: `〔dsh-${k}〕第 ${k} 轮的提问：${FILLER}`,
+  prompt: cut(`〔dsh-${k}〕第 ${k} 轮的提问：${FILLER}`, 50),
+  response: cut(`〔dsh-${k}-答〕${FILLER}`, 120),
+});
+// turns: T(k) 的数组；open = 还没结束的那一轮的 seq（turnBoundary.openTurnStartSeq）；todos = 待办（dsh 每轮开始会清空）
+const dshWrite = (file, turns, { open = null, todos = [{ content: '一项待办', status: 'in_progress' }] } = {}) => fs.writeFileSync(file, JSON.stringify({ record: {
   identity: { cwd: 'C:\\x' },
   rows: {
-    titleInput: { val: { first: { text: turns[0].prompt } } },
+    titleInput: { val: { first: { text: turns[0].full } } },
     turnOutline: { val: { turns: turns.map((t, i) => ({ turn: i + 1, seq: (i + 1) * 10, prompt: t.prompt, response: t.response })) } },
     turnBoundary: { val: { openTurnStartSeq: open } },
     sessionStats: { val: { toolMs: 1200 } },
-    todos: { val: [{ content: '一项待办', status: 'in_progress' }] },
+    todos: { val: todos },
   },
 } }), 'utf8');
 const dshMarkOf = (file) => {
   const m = JSON.parse(fs.readFileSync(path.join(HOME_D, 'scribemark.json'), 'utf8'));
   return { mark: m[file], layout: (m['#layout'] || {})[file] };
 };
-const lastFed = () => { try { return fs.readFileSync(path.join(HOME, 'last-scribe.txt'), 'utf8'); } catch { return ''; } };
-const T = (k) => ({ prompt: `〔dsh-${k}〕第 ${k} 轮的提问`, response: `〔dsh-${k}-答〕${FILLER}` });
+const fedNow = () => fedPrompts().join('\n=====\n');
+const freshRun = (extra, env) => { resetCalls(); fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true }); return dshScribe(extra, env); };
 
-// 一、新的一轮
+// 一、新的一轮：单独一轮不足 200 字 → 水位不动、等下一轮；两轮攒够了一起送
 const D1 = path.join(DSH_D, 'session-grow.json');
 dshWrite(D1, [T(1)]);
 dshScribe(['--init']);
 dshWrite(D1, [T(1), T(2)]);
-resetCalls(); fs.rmSync(path.join(HOME, 'last-scribe.txt'), { force: true });
-dshScribe();
-const grow = calls().length === 1 && lastFed().includes('〔dsh-2〕') && !lastFed().includes('〔dsh-1〕') && dshMarkOf(D1).mark === 2;
-// 二、还没结束的一轮：不算，结束之后再读到它的回答
-dshWrite(D1, [T(1), T(2), { prompt: '〔dsh-3〕第 3 轮的提问', response: '' }], 30);
-resetCalls();
-dshScribe();
-const openSkipped = calls().length === 0 && dshMarkOf(D1).mark === 2;
+freshRun();
+const waited = calls().length === 0 && dshMarkOf(D1).mark === 1;
 dshWrite(D1, [T(1), T(2), T(3)]);
-resetCalls(); fs.rmSync(path.join(HOME, 'last-scribe.txt'), { force: true });
-dshScribe();
-const closedSeen = calls().length === 1 && lastFed().includes('〔dsh-3-答〕') && dshMarkOf(D1).mark === 3;
-// 三、旧切法留下的水位：[首条, 第1轮, 待办, 动过] 扫完是 4。
-//   C1 没变过就升级：换算成 1；之后多一轮，只送新的那轮。C2 升级前已经多了一轮：换算成 4-3=1，同样只送新的那轮。
+freshRun();
+const grow = waited && calls().length === 1 && fedNow().includes('〔dsh-2〕') && fedNow().includes('〔dsh-3〕')
+  && !fedNow().includes('〔dsh-1〕') && dshMarkOf(D1).mark === 3;
+// 二、还没结束的一轮：不算；结束之后它的回答要被读到
+dshWrite(D1, [T(1), T(2), T(3), { full: '', prompt: cut(`〔dsh-4〕第 4 轮的提问：${FILLER}`, 50), response: '' }], { open: 40 });
+freshRun();
+const openSkipped = calls().length === 0 && dshMarkOf(D1).mark === 3;
+dshWrite(D1, [T(1), T(2), T(3), T(4), T(5)]);
+freshRun();
+const closedSeen = calls().length === 1 && fedNow().includes('〔dsh-4-答〕') && dshMarkOf(D1).mark === 5;
+// 三、旧切法留下的水位（4 = [首条, 第1轮, 待办, 动过]）
+//   C1：升级前多了一轮、而且待办被清空了 —— 旧切法下长度还是 4，但第 2 轮没看过，不能被越过；
+//   C2：升级前没变过 —— 换算成 1，之后的新轮次照常读，旧的那轮不重送。
 const C1 = path.join(DSH_D, 'session-old-a.json');
 const C2 = path.join(DSH_D, 'session-old-b.json');
-dshWrite(C1, [T('a1')]);
-dshWrite(C2, [T('b1'), T('b2')]);
+dshWrite(C1, [T('a1'), T('a2')], { todos: [] });
+dshWrite(C2, [T('b1')]);
 const mk = JSON.parse(fs.readFileSync(path.join(HOME_D, 'scribemark.json'), 'utf8'));
 mk[C1] = 4; mk[C2] = 4;                                  // 旧版写下的水位，没有 #layout 标记
 fs.writeFileSync(path.join(HOME_D, 'scribemark.json'), JSON.stringify(mk), 'utf8');
-resetCalls(); fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
-dshScribe();                                             // 换算发生在这一轮：C1 没有新内容，C2 有
+freshRun();                                              // 换算发生在这一轮：两个都换成 1，C1 的第 2 轮单独不足 200 字，先等着
 const migC1 = dshMarkOf(C1); const migC2 = dshMarkOf(C2);
-const fedMig = fedPrompts().join('\n');
-dshWrite(C1, [T('a1'), T('a2')]);
-fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
-dshScribe();
-const fedMig2 = fedPrompts().join('\n');
-const migrated = migC1.mark === 1 && migC1.layout === 2 && migC2.mark === 2 && migC2.layout === 2
-  && fedMig.includes('〔dsh-b2〕') && !fedMig.includes('〔dsh-b1〕') && !fedMig.includes('〔dsh-a1〕')
-  && fedMig2.includes('〔dsh-a2〕') && !fedMig2.includes('〔dsh-a1〕') && dshMarkOf(C1).mark === 2;
-ok('29t dsh：新的一轮被读到、没结束的一轮等结束、旧水位换算后不漏不重', grow && openSkipped && closedSeen && migrated,
-  `新的一轮送进模型且旧的没重送=${grow}；没结束的一轮先不算=${openSkipped}、结束后读到回答=${closedSeen}；`
-  + `旧水位换算：没变过的 ${migC1.mark}（应为 1）、已多一轮的 ${migC2.mark}（应为 2），只送新的那轮=${migrated}`);
+dshWrite(C1, [T('a1'), T('a2'), T('a3')], { todos: [] });
+dshWrite(C2, [T('b1'), T('b2'), T('b3')]);
+freshRun();
+const fedMig = fedNow();
+const migrated = migC1.mark === 1 && migC1.layout === 2 && migC2.mark === 1 && migC2.layout === 2
+  && fedMig.includes('〔dsh-a2〕') && fedMig.includes('〔dsh-b2〕') && !fedMig.includes('〔dsh-a1〕') && !fedMig.includes('〔dsh-b1〕')
+  && dshMarkOf(C1).mark === 3 && dshMarkOf(C2).mark === 3;
+// 四、换算之后、存水位之前被杀：换算必须**先落盘**（Codex 第十轮复核：只在内存里换算时，暂存的 .tmp 是新坐标、
+//   磁盘上还是旧水位，下次对账拿旧水位比新窗口 → 错误补发布，再重做一遍 → 同一段两条候选）
+const C3 = path.join(DSH_D, 'session-old-c.json');
+dshWrite(C3, [T('c1'), T('c2'), T('c3')], { todos: [] });
+const mk3 = JSON.parse(fs.readFileSync(path.join(HOME_D, 'scribemark.json'), 'utf8'));
+mk3[C3] = 3;                                             // 旧切法 [首条, 第1轮, 动过] 扫完是 3；换算成 0，三轮都要读
+fs.writeFileSync(path.join(HOME_D, 'scribemark.json'), JSON.stringify(mk3), 'utf8');
+const r29tKill = freshRun([], { AGENTMEM_FAILPOINT: 'scribe-after-stage' });
+const killedMark = dshMarkOf(C3);
+freshRun();
+const pendD = path.join(HOME_D, 'pending');
+const c1Cands = fs.readdirSync(pendD).filter((f) => f.endsWith('.json'))
+  .filter((f) => JSON.parse(fs.readFileSync(path.join(pendD, f), 'utf8')).title.includes('〔dsh-c1〕')).length;
+const killSafe = r29tKill.status === 86 && killedMark.layout === 2 && killedMark.mark === 0 && c1Cands === 1;
+ok('29t dsh（真实尺寸）：短轮次攒够再送、没结束的一轮等结束、旧水位换算不漏、换算先落盘',
+  grow && openSkipped && closedSeen && migrated && killSafe,
+  `单轮不足 200 字先等着、攒够两轮一起送=${grow}；没结束的一轮先不算=${openSkipped}、结束后读到回答=${closedSeen}；`
+  + `旧水位换算（待办清空的 ${migC1.mark}、没变过的 ${migC2.mark}，都应为 1），新轮次送了、旧轮次没重送=${migrated}；`
+  + `暂存后被杀：退出码 ${r29tKill.status}、磁盘上已是新坐标=${killedMark.layout === 2 && killedMark.mark === 0}、恢复后这段的候选 ${c1Cands} 条（应为 1）`);
 fs.rmSync(HOME_D, { recursive: true, force: true });
 
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次

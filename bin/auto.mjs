@@ -16,8 +16,20 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { holdLock } from '../lib/oslock.mjs';
+
+// ---- worker 的环境变量（见下面「脱离父进程」）：经 WMI 起的 worker 拿不到调用方的环境，
+// 启动方把完整环境写进一个临时文件，worker 第一件事读进来、删掉。必须在算 ROOT 之前（ROOT 取自 AGENTMEM_HOME）。
+{
+  const i = process.argv.indexOf('--env-file');
+  if (i > 0 && process.argv[i + 1]) {
+    const f = process.argv[i + 1];
+    try { Object.assign(process.env, JSON.parse(fs.readFileSync(f, 'utf8'))); } catch { /* 读不了就用自己的环境 */ }
+    try { fs.rmSync(f, { force: true }); } catch { /* 删不掉：下一次启动时按过期清理 */ }
+  }
+}
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
@@ -41,19 +53,79 @@ const log = (s) => {
 
 // ---- 脱离父进程
 // 不用 cmd 的 `start /b`：实测从 hook 那条调用链里它根本没把进程起起来，而且不报错。
-// 自己 spawn 自己是跨平台的，且失败看得见。
+//
+// **Windows 上经 WMI 起 worker**（Win32_Process.Create：新进程的父进程是 WMI 服务，不在调用方的进程树和 Job 里）。
+// 原来是 spawn(detached)，2026-10-09 实测：codex 的 Stop hook 拉起的 worker，在 codex exec 退出时被一起强杀
+// （探针：worker 和它叫的模型进程都没了，auto.running 残留）。detached 只脱离控制台，脱离不了宿主的 Job。
+// 10-08 16:47 之后 auto.log 里一连串只有开头一行的记录都是这么死的 —— 那段时间的触发全来自 codex exec，
+// 自动记忆约 17 小时一次都没跑完、水位表一次没动，而没有任何报错。claude 的 SessionEnd 不杀（同一探针，worker 跑完了）。
+// 这个修法的闸：scripts/acceptance-detach.mjs（自己造一个 kill-on-close 的 Job 宿主，不依赖 codex）。
+//
+// WMI 起的进程**不继承调用方的环境变量**（实测：代理 HTTPS_PROXY 只在 hook 继承来的环境里、注册表里没有，
+// 丢了它 worker 叫模型就连不上）。所以完整环境写进临时文件交给 worker、它读完即删（见文件开头）。
+// 不放命令行：环境里有 API key，命令行同一用户的任何进程都看得到。
+// WMI 起不来就退回原来的 spawn —— claude 触发的照样能跑，只是 codex 触发的会被杀；退回时 auto.log 记一笔。
+const LAUNCH_DIR = path.join(os.tmpdir(), 'agentmem-launch');
+const PS_CREATE = '$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}; '
+  + '$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create '
+  + '-Arguments @{CommandLine=$env:AGENTMEM_LAUNCH_CMD; ProcessStartupInformation=$si}; '
+  + 'Write-Output ("rv=" + $r.ReturnValue)';
+// Windows 命令行的引号规则（CommandLineToArgvW）：引号前的反斜杠加倍、引号转义，末尾的反斜杠加倍
+const quoteArg = (a) => (a && !/[\s"]/.test(a) ? a
+  : `"${String(a).replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, '$1$1')}"`);
+
+// 起来了返回 null；没起来返回原因（调用方退回 spawn）；不知道起没起来返回 { unsure: 原因 }。
+function launchViaWmi(args) {
+  let envFile = null;
+  try {
+    fs.mkdirSync(LAUNCH_DIR, { recursive: true });
+    // 没被 worker 读走的旧文件（worker 没起来）里是完整环境变量，过 10 分钟就删
+    for (const n of fs.readdirSync(LAUNCH_DIR)) {
+      const f = path.join(LAUNCH_DIR, n);
+      try { if (Date.now() - fs.statSync(f).mtimeMs > 10 * 60 * 1000) fs.rmSync(f, { force: true }); } catch { /* 下次再删 */ }
+    }
+    envFile = path.join(LAUNCH_DIR, `${crypto.randomUUID()}.json`);
+    fs.writeFileSync(envFile, JSON.stringify(process.env), 'utf8');
+    const cmd = [process.execPath, import.meta.filename, ...args, '--env-file', envFile].map(quoteArg).join(' ');
+    const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_CREATE], {
+      env: { ...process.env, AGENTMEM_LAUNCH_CMD: cmd }, encoding: 'utf8', windowsHide: true, timeout: 20000,
+    });
+    const rv = (String(r.stdout || '').match(/rv=(\d+)/) || [])[1];
+    if (rv === '0') { envFile = null; return null; }          // 起来了：环境文件归 worker 删
+    if (r.error && r.error.code === 'ETIMEDOUT') {
+      // 不知道起没起来：不退回 spawn（可能起两个），环境文件留给 worker 读走或过期清理
+      envFile = null;
+      return { unsure: 'WMI 启动超时，不确定 worker 起没起来' };
+    }
+    const detail = rv !== undefined ? `返回值 ${rv}`
+      : String((r.error && r.error.message) || r.stderr || '无输出').trim().split('\n')[0].slice(0, 80);
+    return `WMI 没起来（${detail}）`;
+  } catch (e) {
+    return `WMI 没起来（${String(e && e.message).split('\n')[0].slice(0, 80)}）`;
+  } finally {
+    if (envFile) { try { fs.rmSync(envFile, { force: true }); } catch { /* 交给过期清理 */ } }
+  }
+}
+
 if (!process.argv.includes('--worker')) {
   // 把 --agent 一起传下去：不传的话 worker 丢身份，日志看不出是谁触发的。
   // spawn 会**同步抛**（Codex 第三轮复核实测：AGENTMEM_AGENT 超长 → ENAMETOOLONG → hook 退出 1）。
   // hook 非零退出就是记忆系统弄坏了会话收尾，所以包起来：起不来就记一笔、照样退出 0。
-  try {
-    const child = spawn(process.execPath, [import.meta.filename, '--worker', '--agent', AGENT], {
-      detached: true, stdio: 'ignore', env: process.env,
-    });
-    child.on('error', () => { /* 异步的启动失败：进程马上就退了，没人接得住，别让它变成未处理异常 */ });
-    child.unref();
-  } catch (e) {
-    log(`\n===== ${stamp()} =====\n[跳过] 起不了后台 worker：${String(e && e.message).split('\n')[0].slice(0, 120)}`);
+  const args = ['--worker', '--agent', AGENT];
+  const why = process.platform === 'win32' ? launchViaWmi([...args, '--via', 'wmi']) : '不是 Windows';
+  if (why && why.unsure) {
+    log(`\n===== ${stamp()} =====\n[注意] ${why.unsure}`);
+  } else if (why) {
+    try {
+      const child = spawn(process.execPath, [import.meta.filename, ...args, '--via', 'spawn'], {
+        detached: true, stdio: 'ignore', env: process.env,
+      });
+      child.on('error', () => { /* 异步的启动失败：进程马上就退了，没人接得住，别让它变成未处理异常 */ });
+      child.unref();
+      if (process.platform === 'win32') log(`\n===== ${stamp()} =====\n[注意] ${why}，改用普通方式起 worker（宿主退出时可能被一起杀掉）`);
+    } catch (e) {
+      log(`\n===== ${stamp()} =====\n[跳过] 起不了后台 worker：${String(e && e.message).split('\n')[0].slice(0, 120)}（之前：${why}）`);
+    }
   }
   process.exit(0);
 }
@@ -95,7 +167,9 @@ process.on('exit', () => { try { fs.rmSync(RUNNING, { force: true }); } catch { 
 // 每一步最长跑多久，到点子进程被杀，worker 接着走下一步。
 const STEP_TIMEOUT_MS = 30 * 60 * 1000;
 
-log(`\n===== ${stamp()} =====`);
+// 开头一行带上触发方和起法：10-09 那批「只有开头一行」的记录，事后只能靠时间去对是谁触发的。
+const VIA = (() => { const i = process.argv.indexOf('--via'); return i > 0 ? process.argv[i + 1] : '?'; })();
+log(`\n===== ${stamp()} =====  ${AGENT.slice(0, 40)} 触发，经 ${VIA} 起`);
 for (const step of ['scribe', 'review']) {
   const t0 = Date.now();
   try {
