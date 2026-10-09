@@ -22,24 +22,15 @@ import { holdLock } from '../lib/oslock.mjs';
 
 const argOf = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 
-// ---- worker 的环境变量（见下面「脱离父进程」）：经 WMI 起的 worker 拿不到调用方的环境，
-// 启动方把完整环境写进一个临时文件，worker 第一件事读进来、删掉。必须在算 ROOT 之前（ROOT 取自 AGENTMEM_HOME）。
-// **读不到就不跑**（见下面 ENV_LOST）。上一版读不到时用 WMI 给的默认环境接着跑 —— Codex 第十一轮复核指出：
-// 少了代理，叫模型会失败；少了 AGENTMEM_HOME，worker 会去写另一个库（测试时就是写进真实的 ~/.agentmem）。
-// 参数名**不能叫 --env-file**：那是 node 自己的选项，node 24 写在脚本名后面也照样认 —— 文件不在就以退出码 9 直接退出，
-// 这里的代码一行都不跑、什么都不记；文件在就先被 node 当 dotenv 读一遍（验收 acceptance-detach 抓到的）。
-let ENV_LOST = null;
-{
-  const f = argOf('--agentmem-env');
-  if (f) {
-    try { Object.assign(process.env, JSON.parse(fs.readFileSync(f, 'utf8'))); } catch (e) {
-      ENV_LOST = String((e && (e.code || e.message)) || '?').split('\n')[0].slice(0, 60);
-    }
-    try { fs.rmSync(f, { force: true }); } catch { /* 删不掉：下一次启动时按过期清理 */ }
-  }
-}
+// ---- worker 的环境变量是启动方经 WMI 直接交过来的（见下面「脱离父进程」），这里核对**交到了没有**：
+// 启动方生成一个随机令牌，同时放进交过去的环境（AGENTMEM_LAUNCH_TOKEN）和命令行（--token）。
+// 两边对不上 = 环境没交到，worker 拿的是 WMI 给的默认环境 —— 少了代理叫模型会失败，少了 AGENTMEM_HOME 会写错库
+// （Codex 第十一轮复核）→ 不跑（见下面 ENV_LOST）。不经 WMI 起的 worker 没有 --token，环境是直接继承的，不用核对。
+const TOKEN = argOf('--token');
+const ENV_LOST = TOKEN !== undefined && process.env.AGENTMEM_LAUNCH_TOKEN !== TOKEN;
+delete process.env.AGENTMEM_LAUNCH_TOKEN;   // 不再往 scribe/review 的子进程里传
 
-// 库的位置启动方也在命令行里给一份（--home，不是秘密）：环境文件读不到时，worker 仍然知道该往哪个库的日志里报错。
+// 库的位置启动方也在命令行里给一份（--home，不是秘密）：环境没交到时，worker 仍然知道该往哪个库的日志里报错。
 const ROOT = argOf('--home') || process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
 const LOG = path.join(ROOT, 'auto.log');
@@ -47,10 +38,7 @@ const LOG = path.join(ROOT, 'auto.log');
 // 身份走参数：hooks.json 只能写命令字符串，设不了环境变量。
 // scribe/review 的归属其实来自 scribes.json，这里只是满足 CLI 的「必须有身份」检查，
 // 但写对了日志才看得出是谁触发的。
-const AGENT = (() => {
-  const i = process.argv.indexOf('--agent');
-  return (i > 0 && process.argv[i + 1]) || process.env.AGENTMEM_AGENT || 'claude';
-})();
+const AGENT = argOf('--agent') || process.env.AGENTMEM_AGENT || 'claude';
 
 // 这两样都不许抛：hook 进程在下面「脱离父进程」之前就会执行到这里，
 // 抛出去就是 hook 非零退出 —— 记忆系统不该能弄坏会话收尾（Codex 复核指出的旧缺口）。
@@ -63,19 +51,29 @@ const log = (s) => {
 // ---- 脱离父进程
 // 不用 cmd 的 `start /b`：实测从 hook 那条调用链里它根本没把进程起起来，而且不报错。
 //
-// **Windows 上经 WMI 起 worker**（Win32_Process.Create：新进程的父进程是 WMI 服务，不在调用方的进程树和 Job 里）。
-// 原来是 spawn(detached)，2026-10-09 实测：codex 的 Stop hook 拉起的 worker，在 codex exec 退出时被一起强杀
-// （探针：worker 和它叫的模型进程都没了，auto.running 残留）。detached 只脱离控制台，脱离不了宿主的 Job。
-// 10-08 16:47 之后 auto.log 里一连串只有开头一行的记录都是这么死的 —— 那段时间的触发全来自 codex exec，
-// 自动记忆约 17 小时一次都没跑完、水位表一次没动，而没有任何报错。claude 的 SessionEnd 不杀（同一探针，worker 跑完了）。
-// 这个修法的闸：scripts/acceptance-detach.mjs（自己造一个 kill-on-close 的 Job 宿主，不依赖 codex）。
+// **Windows 上经 WMI 起 worker**（Win32_Process.Create：新进程的父进程是 WMI 服务，不在调用方的进程树和 Job 里，
+// 也不继承调用方的任何句柄）。原来是 spawn(detached)，2026-10-09 实测：codex 的 Stop hook 拉起的 worker 被一起强杀
+// （探针：worker 和它叫的模型进程都没了，auto.running 残留）。10-08 16:47 起 auto.log 里一连串只有开头一行的记录
+// 都是这么死的 —— 那段时间的触发全来自 codex exec，自动记忆约 17 小时一次都没跑完，没有任何报错。
+// 机制（Codex 第十一轮复核读 0.162 的 hooks/command_runner.rs）：codex 在 Job 里跑 hook，**等 hook 的输出关闭**，
+// 正常结束就留着子孙进程；超时（30 秒）才终止整个 Job。旧版 hook 实测约 32 秒、以超时结束 —— 推测是 detached 的
+// worker 继承了 hook 的输出管道、管道一直不关（这一步是推测）。WMI 起的 worker 不继承句柄，hook 3.5 秒正常结束。
+// claude 的 SessionEnd 不这样杀（同一探针，worker 跑完了）。
+// 这个修法的闸：scripts/acceptance-detach.mjs（自己造一个 kill-on-close 的 Job 宿主，屏障保证「宿主死时 worker 还没做完」）。
 //
 // WMI 起的进程**不继承调用方的环境变量**（实测：代理 HTTPS_PROXY 只在 hook 继承来的环境里、注册表里没有，
-// 丢了它 worker 叫模型就连不上）。所以完整环境写进临时文件交给 worker、它读完即删（见文件开头）。
-// 不放命令行：环境里有 API key，命令行同一用户的任何进程都看得到。
+// 丢了它 worker 叫模型就连不上）。环境经 Win32_ProcessStartup.EnvironmentVariables 直接交过去
+// （CreateFlags 0x400 = Unicode 环境，中文、空格、引号都能原样过去 —— Codex 第十一轮复核验证过）。
+// 上一版是写进 %TEMP% 下的临时文件、worker 读完即删：Codex 第十一轮复核实测那个目录继承了 CodexSandboxUsers 的
+// 修改权限，文件里是含 API key 的完整环境，失败路径还会残留。现在不落盘。也不放命令行：命令行同一用户的任何进程都看得到。
+// 环境交给 PowerShell 用的是它自己的环境变量（AGENTMEM_LAUNCH_ENV），和 hook 本来就有的环境同一个暴露面。
+//
+// 另一个只在 WMI 起的进程里才会遇到的坑：Claude 桌面应用是 MSIX 打包的，在它里面装进 %APPDATA% 的东西
+// （npm 全局命令）WMI 起的进程看不到 —— 2026-10-09 codex.cmd 就是这样找不到的。那是环境问题，不在这里修。
 // WMI 起不来就退回原来的 spawn —— claude 触发的照样能跑，只是 codex 触发的会被杀；退回时 auto.log 记一笔。
-const LAUNCH_DIR = path.join(os.tmpdir(), 'agentmem-launch');
-const PS_CREATE = '$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ShowWindow=[uint16]0}; '
+const PS_CREATE = '$vars = [string[]](ConvertFrom-Json $env:AGENTMEM_LAUNCH_ENV); '
+  + '$si = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly '
+  + '-Property @{ShowWindow=[uint16]0; CreateFlags=[uint32]1024; EnvironmentVariables=$vars}; '
   + '$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create '
   + '-Arguments @{CommandLine=$env:AGENTMEM_LAUNCH_CMD; ProcessStartupInformation=$si}; '
   + 'Write-Output ("rv=" + $r.ReturnValue)';
@@ -85,34 +83,25 @@ const quoteArg = (a) => (a && !/[\s"]/.test(a) ? a
 
 // 起来了返回 null；没起来返回原因（调用方退回 spawn）；不知道起没起来返回 { unsure: 原因 }。
 function launchViaWmi(args) {
-  let envFile = null;
+  // 上一版留下的交接文件（含完整环境变量）：不管还剩没剩，删掉
+  try { fs.rmSync(path.join(os.tmpdir(), 'agentmem-launch'), { recursive: true, force: true }); } catch { /* 下次再删 */ }
   try {
-    fs.mkdirSync(LAUNCH_DIR, { recursive: true });
-    // 没被 worker 读走的旧文件（worker 没起来）里是完整环境变量，过 10 分钟就删
-    for (const n of fs.readdirSync(LAUNCH_DIR)) {
-      const f = path.join(LAUNCH_DIR, n);
-      try { if (Date.now() - fs.statSync(f).mtimeMs > 10 * 60 * 1000) fs.rmSync(f, { force: true }); } catch { /* 下次再删 */ }
-    }
-    envFile = path.join(LAUNCH_DIR, `${crypto.randomUUID()}.json`);
-    fs.writeFileSync(envFile, JSON.stringify(process.env), 'utf8');
-    const cmd = [process.execPath, import.meta.filename, ...args, '--agentmem-env', envFile].map(quoteArg).join(' ');
+    const token = crypto.randomUUID();
+    const vars = Object.entries({ ...process.env, AGENTMEM_LAUNCH_TOKEN: token }).map(([k, v]) => `${k}=${v}`);
+    const cmd = [process.execPath, import.meta.filename, ...args, '--token', token].map(quoteArg).join(' ');
     const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PS_CREATE], {
-      env: { ...process.env, AGENTMEM_LAUNCH_CMD: cmd }, encoding: 'utf8', windowsHide: true, timeout: 20000,
+      env: { ...process.env, AGENTMEM_LAUNCH_CMD: cmd, AGENTMEM_LAUNCH_ENV: JSON.stringify(vars) },
+      encoding: 'utf8', windowsHide: true, timeout: 20000,
     });
     const rv = (String(r.stdout || '').match(/rv=(\d+)/) || [])[1];
-    if (rv === '0') { envFile = null; return null; }          // 起来了：环境文件归 worker 删
-    if (r.error && r.error.code === 'ETIMEDOUT') {
-      // 不知道起没起来：不退回 spawn（可能起两个），环境文件留给 worker 读走或过期清理
-      envFile = null;
-      return { unsure: 'WMI 启动超时，不确定 worker 起没起来' };
-    }
+    if (rv === '0') return null;
+    // 不知道起没起来：不退回 spawn（可能起两个，auto 锁会让第二个让路，但没必要）
+    if (r.error && r.error.code === 'ETIMEDOUT') return { unsure: 'WMI 启动超时，不确定 worker 起没起来' };
     const detail = rv !== undefined ? `返回值 ${rv}`
       : String((r.error && r.error.message) || r.stderr || '无输出').trim().split('\n')[0].slice(0, 80);
     return `WMI 没起来（${detail}）`;
   } catch (e) {
     return `WMI 没起来（${String(e && e.message).split('\n')[0].slice(0, 80)}）`;
-  } finally {
-    if (envFile) { try { fs.rmSync(envFile, { force: true }); } catch { /* 交给过期清理 */ } }
   }
 }
 
@@ -139,9 +128,9 @@ if (!process.argv.includes('--worker')) {
   process.exit(0);
 }
 
-// ---- 启动方交来的环境没读到：不跑（见文件开头）。日志写进 --home 指的那个库，不是默认的。
+// ---- 启动方交来的环境没交到：不跑（见文件开头）。日志写进 --home 指的那个库，不是默认的。
 if (ENV_LOST) {
-  log(`\n===== ${stamp()} =====\n[跳过] 读不到启动方交来的环境变量（${ENV_LOST}），这次不跑 —— `
+  log(`\n===== ${stamp()} =====\n[跳过] 启动方交来的环境变量没收到（令牌对不上），这次不跑 —— `
     + '用默认环境跑的话，少了代理叫模型会失败，少了 AGENTMEM_HOME 会写错库。');
   process.exit(0);
 }

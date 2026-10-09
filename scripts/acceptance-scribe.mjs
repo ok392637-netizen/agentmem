@@ -1184,6 +1184,30 @@ ok('29r 没审过的候选不压新候选：一条被驳回，另一条照样进
 fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
+// ---- 29w. 和库里某条很像（≥ 0.96）但讲的是另一件事：不能直接当「已记过」丢掉，交给审核者对着那条判
+// Codex 第十轮量到、第十一轮端到端复现：A（端口 3001）入库之后，B（端口 3002）被判「已记过」—— 水位越过、候选没了。
+// 现在只有逐字相同才直接挡；很像的照常发布，把库里那条一起给审核者（审核 prompt 里有「库里已有的一条很像的记忆」）。
+// 桩的正文是同一个模板，两段只差服务器和端口，实测余弦远高于 0.96。
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.writeFileSync(MODE, 'accept', 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('A 服务器的服务端口改成 3001', ['Edit']), 'utf8');
+memo(['scribe']);
+memo(['review']);                                        // A 进库
+const aRec = (() => { try { return fs.readFileSync(path.join(HOME, 'log', 'claude.jsonl'), 'utf8').split('\n').filter(Boolean)
+  .map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter((r) => r && r.title && r.title.includes('3001')).pop(); } catch { return null; } })();
+fs.appendFileSync(CT_FILE, claudeTurn('B 服务器的服务端口改成 3002', ['Edit']), 'utf8');
+const out29w = memo(['scribe']);
+const bCand = pendingCands().find((c) => c.title.includes('3002'));
+fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+memo(['review']);
+let review29w = '';
+try { review29w = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
+ok('29w 和库里那条很像但不是同一件事：照常发布，审核者看得到库里那条', !!aRec && !!bCand && !/已记过/.test(out29w)
+  && bCand.similar && bCand.similar.id === aRec.id && review29w.includes('库里已有的一条很像的记忆') && review29w.includes('3001'),
+  `A 进库=${!!aRec}；B 发布了=${!!bCand}（旧逻辑判「已记过」丢掉）；B 带着 A 的 id 和相似度=${!!(bCand && bCand.similar && aRec && bCand.similar.id === aRec.id)}`
+  + `（${bCand && bCand.similar ? bCand.similar.score : '-'}）；审核 prompt 里有库里那条=${review29w.includes('库里已有的一条很像的记忆')}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
 // ---- 29s. 单独一行就超过上限：只能截断，但必须报出来（报对文件、报对行号）
 // 唯一还会丢内容的情况（README 已知边界）。第九轮复核：运行中没有任何诊断，水位照常越过。
 const lines29s = fullLines(CT_FILE);
@@ -1193,6 +1217,24 @@ const want29s = `${path.basename(CT_FILE)} 第 ${lines29s + 2} 行单独就有`;
 ok('29s 单独一行超过上限：截断并在 stderr 报出文件和行号', r29s.stderr.includes(want29s),
   `应报「${want29s}」；实际：${(r29s.stderr.match(/[^\n]*单独就有[^\n]*/) || ['无'])[0].slice(0, 70)}`);
 fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 29x. 不足 200 字的短尾：会话还在写时先等着，停了两小时以上就照常送一次
+// Codex 第十一轮复核：短窗口「水位不动、等攒够」之后，会话停在短尾上的话那段永远不送 —— dsh 会话最后单出来的一轮就是这样。
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+appendLines(CT_FILE, [userL('短尾'), asstL('改了一行。', ['Edit'])]);
+resetCalls();
+memo(['scribe']);
+const waited29x = calls().length === 0 && markOf(CT_FILE) < fullLines(CT_FILE);
+const old = new Date(Date.now() - 3 * 3600 * 1000);
+fs.utimesSync(CT_FILE, old, old);                        // 会话已经三小时没动静
+resetCalls();
+memo(['scribe']);
+const flushed29x = calls().length === 1 && markOf(CT_FILE) === fullLines(CT_FILE);
+resetCalls();
+memo(['scribe']);
+ok('29x 短尾：会话还在写时等着，停了两小时以上照常送一次，之后不再重送', waited29x && flushed29x && calls().length === 0,
+  `刚写完时没叫模型、水位没动=${waited29x}；停了 3 小时之后叫了一次、水位到末尾=${flushed29x}（旧逻辑永远不送）；再跑叫模型 ${calls().length} 次（应为 0）`);
+fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---- 29t. dsh：真实尺寸的新轮次、还没结束的一轮、旧切法留下的水位
 // 第九轮复核（严重，旧缺陷）：dsh 的伪行是 [首条, 各轮…, 待办, 动过]，新的一轮插在「待办、动过」前面，
@@ -1292,7 +1334,42 @@ ok('29t dsh（真实尺寸）：短轮次攒够再送、没结束的一轮等结
   `单轮不足 200 字先等着、攒够两轮一起送=${grow}；没结束的一轮先不算=${openSkipped}、结束后读到回答=${closedSeen}；`
   + `旧水位换算（待办清空的 ${migC1.mark}、没变过的 ${migC2.mark}，都应为 1），新轮次送了、旧轮次没重送=${migrated}；`
   + `暂存后被杀：退出码 ${r29tKill.status}、磁盘上已是新坐标=${killedMark.layout === 2 && killedMark.mark === 0}、恢复后这段的候选 ${c1Cands} 条（应为 1）`);
+
+// ---- 29t2. 旧版留下的 dsh 暂存（没有坐标版本）：判断不了，原样隔离
+// Codex 第十一轮复核用当时真实落盘的状态复现：f59455b 在内存里换算后暂存了新坐标的 .tmp、水位还是旧的；
+// 按旧水位判成「已提交」补发布，换算后又重做 → 两条。旧版暂存分不出是哪套坐标，只能隔离。
+// D1 的水位早越过了 [0,1]：哪一步没拦住，它就会被补发布出来。
+const legacyTmp = path.join(pendD, `${crypto.randomUUID()}.json.tmp`);
+const legacyBody = JSON.stringify({ id: 'legacy-dsh', agent: 'dsh', title: '旧版暂存', text: '没有坐标版本', sourceFile: D1, window: [0, 1] });
+fs.writeFileSync(legacyTmp, legacyBody, 'utf8');
+freshRun();
+const legacyKept = fs.existsSync(`${legacyTmp}.corrupt`) && fs.readFileSync(`${legacyTmp}.corrupt`, 'utf8') === legacyBody
+  && !fs.existsSync(legacyTmp) && !fs.existsSync(legacyTmp.slice(0, -'.tmp'.length));
+ok('29t2 旧版 dsh 暂存（没有坐标版本）原样隔离，不补发布', legacyKept, `原样挪成 .corrupt、没有被补发布=${legacyKept}`);
 fs.rmSync(HOME_D, { recursive: true, force: true });
+
+// ---- 29y. `--init --agent claude` 读失败：别家的 dsh 旧水位也不能被换算落盘
+// Codex 第十一轮复核：换算放在 --init 之前，init 读失败退出时 dsh 水位已经写了，「没有写任何水位」那句话是假的。
+const HOME_Y = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-inity-'));
+fs.mkdirSync(path.join(HOME_Y, 'ct'), { recursive: true });
+fs.mkdirSync(path.join(HOME_Y, 'dsh'), { recursive: true });
+fs.writeFileSync(path.join(HOME_Y, 'scribes.json'), JSON.stringify({
+  claude: { model: 'stub', format: 'claude', transcripts: [path.join(HOME_Y, 'ct', '*.jsonl')], run: runOf('claude') },
+  dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(HOME_Y, 'dsh', '*.json')], run: ['node', STUB, 'dsh'] },
+}, null, 2), 'utf8');
+fs.writeFileSync(path.join(HOME_Y, 'ct', 'a.jsonl'), claudeTurn('init 读失败', ['Edit']), 'utf8');
+const DY = path.join(HOME_Y, 'dsh', 'session-y.json');
+dshWrite(DY, [T('y1'), T('y2')]);
+const markY = path.join(HOME_Y, 'scribemark.json');
+fs.writeFileSync(markY, JSON.stringify({ [DY]: 4 }), 'utf8');   // 旧版写下的 dsh 水位，没有 #layout
+const markYBefore = fs.readFileSync(markY, 'utf8');
+const r29y = spawnSync(process.execPath, [CLI, 'scribe', '--init', '--agent', 'claude'], {
+  env: { ...autoEnv, AGENTMEM_HOME: HOME_Y, AGENTMEM_FAULT: 'init-read' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const markYAfter = fs.readFileSync(markY, 'utf8');
+ok('29y --init 读失败退出：水位表一个字节都没动（别家的 dsh 旧水位也没被换算）', r29y.status !== 0 && markYAfter === markYBefore,
+  `退出码 ${r29y.status}（应非 0）；水位表没动=${markYAfter === markYBefore}`);
+fs.rmSync(HOME_Y, { recursive: true, force: true });
 
 // ---- 30. 同一个 id 的候选在 pending 里有两份，只能进库一次
 // 两份同 id 的来源是真实的：旧逻辑下 scribe 被杀过、或者有人手动复制过 pending 里的文件。
