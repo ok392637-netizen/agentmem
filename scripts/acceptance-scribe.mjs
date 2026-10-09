@@ -89,13 +89,15 @@ if (isReview) {
     ? { accept: false, reason: '只是流水账，没有可复用的判据' }
     : { accept: true, reason: '忠实于源片段且给了具体判据' };
   process.stdout.write('先想一想……\\n' + JSON.stringify(verdict) + '\\n');
-} else if (mode === 'dup') {
+} else if (mode === 'dup' || mode === 'dup-nospace') {
   // 故意吐一条和库里已有记忆逐字相同的，用来验①层去重闸。
+  // dup-nospace：只把正文里「memo add」中间那个空格去掉 —— 不是同一段文字，不该被当成逐字相同。
   // 引证也要给真的 —— 否则会先被引证闸拦下，根本走不到去重那一步。
   const w = input.split('【会话片段】')[1] || '';
+  const text = '现象出在 memo add 卡住了一直不返回；判据 readFileSync(0) 在永不关闭的管道上一直等，改 --stdin。';
   process.stdout.write(JSON.stringify({ worth: true, type: 'pitfall',
       title: '坑：memo add 卡住了一直不返回',
-      text: '现象出在 memo add 卡住了一直不返回；判据 readFileSync(0) 在永不关闭的管道上一直等，改 --stdin。',
+      text: mode === 'dup' ? text : text.replace('memo add', 'memoadd'),
       quotes: [w.trim().slice(0, 120)] }) + '\\n');
 } else {
   // 候选必须**跟着输入变**，否则每条候选都一样，去重闸会把后面的全挡掉，
@@ -110,7 +112,8 @@ if (isReview) {
   const quotes = fake
     ? [m.trim().slice(0, 60), '这段话在原文里根本不存在，是我自己编出来充当证据的一句话。']
     : [m.trim().slice(0, 60), m.trim().slice(60, 180)];
-  process.stdout.write('让我分析一下这段对话。\\n嗯，确实有个坑。\\n'
+  // accept-fffd：废话里夹一个字面的 �（合法 UTF-8）—— 不能因此把整段当 GBK 解坏
+  process.stdout.write('让我分析一下这段对话。\\n嗯，确实有个坑。\\n' + (mode === 'accept-fffd' ? '（这里有个 � 字符）\\n' : '')
     + JSON.stringify({ worth: true, type: 'pitfall',
         title: '坑：' + key,
         text: '现象出在 ' + key + '；判据 readFileSync(0) 在永不关闭的管道上一直等，改 --stdin。',
@@ -872,7 +875,8 @@ fs.rmSync(PEND, { recursive: true, force: true });
 // 那个窗口再也不会被重做，删了就是丢。
 // window 用 [0, 1]：CT_FILE 的水位早就越过 1 了，哪一种校验被拿掉，那个 .tmp 就会被**补发布**，测得出来。
 fs.mkdirSync(PEND, { recursive: true });
-const good29j = { id: 'meta', title: '元数据无效的暂存', text: '能解析', sourceFile: CT_FILE, window: [0, 1] };
+// agent 必须是配置里有的：作者认不出来的暂存会被另一条规则隔离（下面最后一种），那样前面几种就测不到各自的校验了
+const good29j = { id: 'meta', agent: 'claude', title: '元数据无效的暂存', text: '能解析', sourceFile: CT_FILE, window: [0, 1] };
 const variants29j = [
   ['缺 sourceFile', { ...good29j, sourceFile: undefined }],
   ['缺 window', { ...good29j, window: undefined }],
@@ -882,6 +886,8 @@ const variants29j = [
   ['window 起点不小于终点', { ...good29j, window: [1, 1] }],
   ['sourceFile 是空串', { ...good29j, sourceFile: '' }],
   ['源会话不在扫描范围里', { ...good29j, sourceFile: path.join(HOME, 'gone', 'deleted.jsonl'), window: [0, 999999] }],
+  // Codex 第十二轮复核：从配置里删掉 dsh 后，它留下的旧暂存绕过了坐标核对、被补发布
+  ['作者不在配置里', { ...good29j, agent: 'removed-agent' }],
 ].map(([what, obj]) => {
   const p = path.join(PEND, `${crypto.randomUUID()}.json.tmp`);
   const body = JSON.stringify(obj);
@@ -891,7 +897,7 @@ const variants29j = [
 memo(['scribe']);
 const bad29j = variants29j.filter(({ p, body }) => !(fs.existsSync(`${p}.corrupt`)
   && fs.readFileSync(`${p}.corrupt`, 'utf8') === body && !fs.existsSync(p) && !fs.existsSync(p.slice(0, -'.tmp'.length))));
-ok('29j 元数据无效的 .tmp（八种各一个）全部原样留着，不删也不发布', bad29j.length === 0 && jsons().length === 0,
+ok('29j 元数据无效的 .tmp（九种各一个）全部原样留着，不删也不发布', bad29j.length === 0 && jsons().length === 0,
   `没被原样隔离的：${bad29j.map((v) => v.what).join('、') || '无'}；被发布出来的 ${jsons().length} 条（应为 0）`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
@@ -1202,11 +1208,38 @@ fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
 memo(['review']);
 let review29w = '';
 try { review29w = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
-ok('29w 和库里那条很像但不是同一件事：照常发布，审核者看得到库里那条', !!aRec && !!bCand && !/已记过/.test(out29w)
-  && bCand.similar && bCand.similar.id === aRec.id && review29w.includes('库里已有的一条很像的记忆') && review29w.includes('3001'),
+// 审核者要看到的是库里那条的**正文**（不只是标题）：Codex 第十二轮复核把 similar.text 清空，原断言照样通过 ——
+// 因为 3001 在标题里就有。所以断言「库里那条」那一段里有 A 的完整正文。
+const simSection = review29w.split('【库里已有的一条很像的记忆】')[1] || '';
+const sawABody = !!aRec && simSection.includes(aRec.text) && simSection.includes(aRec.title);
+ok('29w 和库里那条很像但不是同一件事：照常发布，审核者看得到库里那条的正文', !!aRec && !!bCand && !/已记过/.test(out29w)
+  && bCand.similar && bCand.similar.id === aRec.id && sawABody,
   `A 进库=${!!aRec}；B 发布了=${!!bCand}（旧逻辑判「已记过」丢掉）；B 带着 A 的 id 和相似度=${!!(bCand && bCand.similar && aRec && bCand.similar.id === aRec.id)}`
-  + `（${bCand && bCand.similar ? bCand.similar.score : '-'}）；审核 prompt 里有库里那条=${review29w.includes('库里已有的一条很像的记忆')}`);
+  + `（${bCand && bCand.similar ? bCand.similar.score : '-'}）；审核 prompt 里「库里那条」一段有 A 的标题和正文=${sawABody}`);
 fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 29z. 「逐字相同」就是逐字相同：只差一个内部空格的两段不是同一段
+// Codex 第十二轮复核：判定用了引证核对的 norm（删掉所有空白和引号），VALUE="a b" 和 VALUE="ab" 被当成相同、丢掉。
+// 库里此时有 29r 进库的那条 dup；dup-nospace 只把正文里「memo add」的空格去掉。
+fs.writeFileSync(MODE, 'dup-nospace', 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('只差一个空格的那条', ['Edit']), 'utf8');
+const out29z = memo(['scribe']);
+const nospace = pendingCands().find((c) => c.text.includes('memoadd'));
+ok('29z 只差一个内部空格：不算逐字相同，照常发布（带着库里那条交给审核）', !!nospace && !/已记过/.test(out29z) && !!(nospace && nospace.similar),
+  `发布了=${!!nospace}（旧逻辑删掉空格后判成相同、丢掉）；带着库里那条=${!!(nospace && nospace.similar)}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
+// ---- 29v2. 合法 UTF-8 里夹一个字面的 �：不能把整段当 GBK 解坏
+// Codex 第十二轮复核：上一版看「解出来的字里有没有 �」，模型在 JSON 前的废话里吐一个就会整段转坏、引证对不上、候选被误驳。
+fs.writeFileSync(MODE, 'accept-fffd', 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('输出里夹着替换符的那条', ['Edit']), 'utf8');
+resetCalls();
+memo(['scribe']);
+const fffdCand = pendingCands().find((c) => c.title.includes('输出里夹着替换符的那条'));
+ok('29v2 输出里有字面的 �：照常按 UTF-8 解，候选正常产出、不重问', !!fffdCand && calls().length === 1,
+  `候选产出=${!!fffdCand}（旧逻辑整段当 GBK 解坏、引证对不上被驳）；调模型 ${calls().length} 次（应为 1）`);
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---- 29s. 单独一行就超过上限：只能截断，但必须报出来（报对文件、报对行号）
 // 唯一还会丢内容的情况（README 已知边界）。第九轮复核：运行中没有任何诊断，水位照常越过。
