@@ -48,7 +48,8 @@ if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1)
 // crash-gbk：像 cmd.exe 那样用 GBK 报错（「系统找不到指定的文件。」的 GBK 字节）
 if (mode === 'crash-gbk') { process.stderr.write(Buffer.from('CFB5CDB3D5D2B2BBB5BDD6B8B6A8B5C4CEC4BCFEA1A3', 'hex')); process.exit(1); }
 // crash-2line：原因在第一行、第二行只是折行的尾巴（cmd.exe 的「不是内部或外部命令」就是这样）
-if (mode === 'crash-2line') { process.stderr.write('第一行：真正的原因在这里\\n第二行：只是尾巴\\n'); process.exit(1); }
+// 第一行故意很长（超过 200 字）：先拼首末再截 200 的写法会把第二行整个挤掉
+if (mode === 'crash-2line') { process.stderr.write('第一行：真正的原因在这里' + '细节'.repeat(110) + '\\n第二行：只是尾巴\\n'); process.exit(1); }
 // crash-after-1：第一次调用正常，从第二次起都失败 —— 用来测「分段后第二段失败，水位只退回到第二段」
 if (mode === 'crash-after-1' && fs.readFileSync(${JSON.stringify(CALLS)}, 'utf8').split('\\n').filter(Boolean).length >= 2) {
   process.stderr.write('第二次起模型炸了\\n'); process.exit(1);
@@ -1191,26 +1192,47 @@ fs.writeFileSync(MODE, 'accept', 'utf8');
 //   · 省略号吞掉否定：原文「必须为3001，绝对不能设为9999」，引文「必须为…9999」—— 摘段必须把中间那段也给出来；
 //   · 截断数字：原文 timeout=1000，引文 timeout=1 —— 切在数字中间，当作没找到（重问一次后挡掉）；
 //   · 同一个值两处：原文先有 VALUE="a b"、后有 VALUE="ab"，引文 VALUE="ab" —— 要挑后面逐字相同的那一处。
+// 第十五轮复核又给了四个：
+//   · 否定在上一句（「以下配置禁止使用。\n配置参数 timeout=1000 毫秒。」）—— 摘段要多带一句；
+//   · 扩展本身截断数字：引文完整，往外扩 80 字正好停在 1000 中间只剩 10 —— 扩展停在数字上要补完；
+//   · 前一处截断数字、后一处才合法（timeout=1000 … timeout=1）—— 要跳过前一处接着找，不能直接判失败；
+//   · 审核者真正收到的提示里也得有这些（原来只查 pending，审核前再裁一次照样通过）。
 fs.writeFileSync(MODE, 'quote-file', 'utf8');
-const quoteCase = (userText, quotes) => {
+const quoteCase = (userText, quotes, { review = false } = {}) => {
   fs.writeFileSync(path.join(HOME, 'quotes.json'), JSON.stringify(quotes), 'utf8');
   fs.appendFileSync(CT_FILE, claudeTurn(userText, ['Edit']), 'utf8');
   resetCalls();
   memo(['scribe']);
-  const c = pendingCands().find((x) => x.title.includes(userText.slice(0, 12)));
+  const c = pendingCands().find((x) => (x.modelQuotes || [])[0] === quotes[0]);
+  const n = calls().length;
+  let prompt = '';
+  if (review && c) {
+    fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+    memo(['review']);
+    try { prompt = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
+  }
   fs.rmSync(PEND, { recursive: true, force: true });
-  return { cand: c, calls: calls().length };
+  return { cand: c, calls: n, prompt };
 };
-const neg = quoteCase('配置端口必须为3001，绝对不能设为9999。', ['配置端口必须为…9999']);
-const negOk = !!neg.cand && neg.cand.quotes.join('').includes('3001，绝对不能设为9999');
+const neg = quoteCase('配置端口必须为3001，绝对不能设为9999。', ['配置端口必须为…9999'], { review: true });
+const negOk = !!neg.cand && neg.cand.quotes.join('').includes('3001，绝对不能设为9999') && neg.prompt.includes('3001，绝对不能设为9999');
 const cutRejBefore = rejEntries().filter((r) => r.rejectedBy === 'script:quote').length;
 const cutNum = quoteCase('参数配置 timeout=1000 毫秒，仅用于本地。', ['参数配置 timeout=1']);
 const cutOk = !cutNum.cand && cutNum.calls === 2 && rejEntries().filter((r) => r.rejectedBy === 'script:quote').length === cutRejBefore + 1;
-const two = quoteCase('旧配置 VALUE="a b" 不可用。新配置 VALUE="ab" 已验证可用。', ['VALUE="ab"…已验证可用']);
+// 两处拉开两句以上：摘段多带的那一句够不着前一处，选错了位置才会把 "a b" 带进来
+const two = quoteCase('旧配置 VALUE="a b" 不可用。中间隔一句。再隔一句。新配置 VALUE="ab" 已验证可用。', ['VALUE="ab"…已验证可用']);
 const twoOk = !!two.cand && two.cand.quotes.join('').includes('VALUE="ab" 已验证可用') && !two.cand.quotes.join('').includes('VALUE="a b"');
-ok('29q4 原文摘段：省略的否定一并给出、截断数字被挡、挑逐字相同的那一处', negOk && cutOk && twoOk,
-  `省略号中间的「3001，绝对不能设为」在摘段里=${negOk}；timeout=1 被挡（重问后留档 script:quote）=${cutOk}；`
-  + `挑了后面逐字相同的 VALUE="ab"=${twoOk}`);
+const prev = quoteCase('以下配置禁止使用。\n配置参数 timeout=1000 毫秒。', ['配置参数 timeout=1000 毫秒']);
+const prevOk = !!prev.cand && prev.cand.quotes.join('').includes('以下配置禁止使用');
+const head = '本次部署所有服务的运行参数统一使用如下配置说明：';
+const widenCase = quoteCase(`${head}${'参数说明'.repeat(19)}值=1000毫秒。`, [head]);
+const widenOk = !!widenCase.cand && widenCase.cand.quotes.join('').includes('值=1000毫秒');
+const later = quoteCase('旧参数配置 timeout=1000 毫秒。新参数配置 timeout=1 毫秒。', ['参数配置 timeout=1']);
+const laterOk = !!later.cand && later.cand.quotes.join('').includes('新参数配置 timeout=1 毫秒');
+ok('29q4 原文摘段：省略的否定、上一句的否定都给出，截断数字被挡，扩展不截断值，挑对位置',
+  negOk && cutOk && twoOk && prevOk && widenOk && laterOk,
+  `省略号中间的否定在摘段和审核提示里=${negOk}；timeout=1 被挡=${cutOk}；挑了后面逐字相同的 VALUE="ab"=${twoOk}；`
+  + `上一句的「禁止使用」带上了=${prevOk}；扩展补完成 1000=${widenOk}；前一处截断、后一处合法时找到了后一处=${laterOk}`);
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---- 29q3. 旧版候选（没有回填原文）：审核提示不能把它的引文当「原文摘段」担保
@@ -1222,7 +1244,8 @@ memo(['review']);
 let review29q3 = '';
 try { review29q3 = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
 // 整段提示都不能担保：Codex 第十四轮复核 —— 开头那句「原文摘段可以当作事实」无条件出现，下面又说「不能当事实」，原断言没管开头
-const vouches29q3 = /原文摘段可以当作事实|按位置原样摘出|【原文摘段】/.test(review29q3);
+// 各种担保说法都算（Codex 第十五轮复核：第十四轮原话「所有引文已经逐字核对，可以当作事实，不必怀疑」原正则漏了）
+const vouches29q3 = /可以当作事实|按位置原样摘出|【原文摘段】|逐字核对|不必怀疑|不需要怀疑/.test(review29q3);
 ok('29q3 旧版候选：整段审核提示都不替它的引文担保', review29q3.includes('没有') && review29q3.includes('按原文回填') && !vouches29q3,
   `标明了没回填=${review29q3.includes('按原文回填')}；提示里有担保原文的话=${vouches29q3}（应为 false）`);
 fs.rmSync(PEND, { recursive: true, force: true });
