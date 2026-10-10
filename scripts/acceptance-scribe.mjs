@@ -47,6 +47,8 @@ if (!isReview) fs.appendFileSync(${JSON.stringify(HOME)} + '/all-scribe.txt', in
 if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1); }
 // crash-gbk：像 cmd.exe 那样用 GBK 报错（「系统找不到指定的文件。」的 GBK 字节）
 if (mode === 'crash-gbk') { process.stderr.write(Buffer.from('CFB5CDB3D5D2B2BBB5BDD6B8B6A8B5C4CEC4BCFEA1A3', 'hex')); process.exit(1); }
+// crash-2line：原因在第一行、第二行只是折行的尾巴（cmd.exe 的「不是内部或外部命令」就是这样）
+if (mode === 'crash-2line') { process.stderr.write('第一行：真正的原因在这里\\n第二行：只是尾巴\\n'); process.exit(1); }
 // crash-after-1：第一次调用正常，从第二次起都失败 —— 用来测「分段后第二段失败，水位只退回到第二段」
 if (mode === 'crash-after-1' && fs.readFileSync(${JSON.stringify(CALLS)}, 'utf8').split('\\n').filter(Boolean).length >= 2) {
   process.stderr.write('第二次起模型炸了\\n'); process.exit(1);
@@ -109,8 +111,11 @@ if (isReview) {
   const isRetry = input.includes('你刚才给的引证');
   const fake = mode === 'fabricate' || (mode === 'fabricate-once' && !isRetry);
   // 两段引证：一段真、一段按 mode 决定真假 —— 顺带验「有一段假就整条作废」
+  // quote-ab：把原话里的 "a b" 抄成 "ab"（改了值）；quote-fake-tail：真实前缀后面接一个编造的「…9999」
   const quotes = fake
     ? [m.trim().slice(0, 60), '这段话在原文里根本不存在，是我自己编出来充当证据的一句话。']
+    : mode === 'quote-ab' ? [m.trim().slice(0, 60).replace('"a b"', '"ab"')]
+    : mode === 'quote-fake-tail' ? [m.trim().slice(0, 60) + '…9999']
     : [m.trim().slice(0, 60), m.trim().slice(60, 180)];
   // accept-fffd：废话里夹一个字面的 �（合法 UTF-8）—— 不能因此把整段当 GBK 解坏
   process.stdout.write('让我分析一下这段对话。\\n嗯，确实有个坑。\\n' + (mode === 'accept-fffd' ? '（这里有个 � 字符）\\n' : '')
@@ -897,8 +902,12 @@ const variants29j = [
 memo(['scribe']);
 const bad29j = variants29j.filter(({ p, body }) => !(fs.existsSync(`${p}.corrupt`)
   && fs.readFileSync(`${p}.corrupt`, 'utf8') === body && !fs.existsSync(p) && !fs.existsSync(p.slice(0, -'.tmp'.length))));
-ok('29j 元数据无效的 .tmp（九种各一个）全部原样留着，不删也不发布', bad29j.length === 0 && jsons().length === 0,
-  `没被原样隔离的：${bad29j.map((v) => v.what).join('、') || '无'}；被发布出来的 ${jsons().length} 条（应为 0）`);
+// memo pending 要把这种「内容完整、判断不了提交没提交」的叫「隔离」，不能叫「读不出来的坏文件」（Codex 第十三轮复核：会误导恢复）
+const pend29j = memo(['pending']);
+const labeled29j = pend29j.includes('隔离') && pend29j.includes('元数据无效的暂存') && !/坏文件 [^\n]*（读不出来/.test(pend29j);
+ok('29j 元数据无效的 .tmp（九种各一个）全部原样留着，不删也不发布；memo pending 标成「隔离」', bad29j.length === 0 && jsons().length === 0 && labeled29j,
+  `没被原样隔离的：${bad29j.map((v) => v.what).join('、') || '无'}；被发布出来的 ${jsons().length} 条（应为 0）；`
+  + `memo pending 标成隔离、没叫成读不出来的坏文件=${labeled29j}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
 // ---- 29k. 积压超过一次能喂的上限：每一行都要进且只进一段，每段不超过上限
@@ -1133,6 +1142,46 @@ fs.writeFileSync(MODE, 'worthless', 'utf8');
 memo(['scribe']);                                   // 把回退的那段做完，别留给后面
 ok('29v 模型用 GBK 报错：日志里解成中文，不是乱码', r29v.stderr.includes('系统找不到指定的文件'),
   `stderr：${(r29v.stderr.match(/[^\n]*模型调用失败[^\n]*/) || ['（没有调用失败那行）'])[0].slice(0, 90)}`);
+
+// ---- 29v3. 报错有两行、原因在第一行：日志里要留住第一行
+// Codex 第十三轮复核：whyFailed 只留最后一行，cmd.exe「'codex.cmd' 不是内部或外部命令，也不是可运行的程序／或批处理文件。」
+// 最后只剩「或批处理文件。」—— 命令名和原因都没了。
+fs.appendFileSync(CT_FILE, claudeTurn('两行报错时留住第一行', ['Edit']), 'utf8');
+fs.writeFileSync(MODE, 'crash-2line', 'utf8');
+const r29v3 = spawnSync(process.execPath, [CLI, 'scribe'], { env: autoEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+memo(['scribe']);
+ok('29v3 两行报错：日志里留住第一行的原因', r29v3.stderr.includes('第一行：真正的原因在这里'),
+  `stderr：${(r29v3.stderr.match(/[^\n]*模型调用失败[^\n]*/) || ['（没有调用失败那行）'])[0].slice(0, 90)}`);
+
+// ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉
+// Codex 第十三轮复核（严重，旧缺陷）：引证核对删掉了所有空白和引号 —— 原文 VALUE="a b"、模型写 VALUE="ab" 照样通过，
+// 还告诉审核者「已逐字核对」，审核者看到的是改过的值，错值进了 log；省略号隔开的片段不足 6 字就被忽略，
+// 真实前缀后面接一个编造的「…9999」也算真引证。
+fs.writeFileSync(MODE, 'quote-ab', 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('VALUE="a b" 设置之后服务起不来', ['Edit']), 'utf8');
+memo(['scribe']);
+const abCand = pendingCands().find((c) => c.title.includes('设置之后服务起不来'));
+fs.writeFileSync(MODE, 'accept', 'utf8');
+fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+memo(['review']);
+let review29q2 = '';
+try { review29q2 = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
+const excerpt29q2 = review29q2.split('【原文摘段】')[1] || '';
+const abOk = !!abCand && abCand.quotes.join('').includes('VALUE="a b"') && !abCand.quotes.join('').includes('VALUE="ab"')
+  && (abCand.modelQuotes || []).join('').includes('VALUE="ab"') && excerpt29q2.includes('VALUE="a b"');
+fs.writeFileSync(MODE, 'quote-fake-tail', 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('真实前缀后面接一个编造的数字', ['Edit']), 'utf8');
+const quoteRejBefore = rejEntries().filter((r) => r.rejectedBy === 'script:quote').length;
+resetCalls();
+memo(['scribe']);
+const fakeTail = pendingCands().find((c) => c.title.includes('编造的数字'));
+const tailOk = !fakeTail && calls().length === 2 && rejEntries().filter((r) => r.rejectedBy === 'script:quote').length === quoteRejBefore + 1;
+ok('29q2 引证：留档和审核看到的是原文（"a b"），不是模型改过的（"ab"）；编造的「…9999」被挡掉', abOk && tailOk,
+  `候选的引证是原文、模型的引文另存=${abOk}（旧逻辑交出去的是 "ab"）；`
+  + `编造尾巴：没发布、重问了一次、留档 script:quote=${tailOk}（旧逻辑不足 6 字的片段被忽略、照样发布）`);
+fs.rmSync(PEND, { recursive: true, force: true });
+fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---- 29q. codex 的同一条消息记了两次（response_item + item_completed）：不管切在哪，都只送一次
 // 第九轮复核：去重原来只在一次提取的范围内，切段之后两条记录分到两段，各送一遍模型，最后同文不同 id 两条都进了库。
