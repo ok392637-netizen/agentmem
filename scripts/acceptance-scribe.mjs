@@ -1183,6 +1183,18 @@ ok('29q2 引证：留档和审核看到的是原文（"a b"），不是模型改
 fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
+// ---- 29q3. 旧版候选（没有回填原文）：审核提示不能把它的引文当「原文摘段」担保
+// 升级前产出的候选 quotes 是模型自己写的引文。新提示说「原文摘段可当事实」，套在旧候选上就又替改写过的引文担保了一次。
+// plant 放的就是这种旧格式（没有 modelQuotes）。
+plant('旧版候选的引文不能当原文');
+fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+memo(['review']);
+let review29q3 = '';
+try { review29q3 = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
+ok('29q3 旧版候选：审核提示标明引文没有按原文回填，不当事实', review29q3.includes('没有按原文回填') && !review29q3.includes('【原文摘段】'),
+  `标明了=${review29q3.includes('没有按原文回填')}；没冒充「原文摘段」=${!review29q3.includes('【原文摘段】')}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
 // ---- 29q. codex 的同一条消息记了两次（response_item + item_completed）：不管切在哪，都只送一次
 // 第九轮复核：去重原来只在一次提取的范围内，切段之后两条记录分到两段，各送一遍模型，最后同文不同 id 两条都进了库。
 // 窗口边界切在两条之间时同理。现在按整个文件只认第一次出现。
