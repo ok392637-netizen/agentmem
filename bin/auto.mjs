@@ -84,7 +84,11 @@ const quoteArg = (a) => (a && !/[\s"]/.test(a) ? a
 // 起来了返回 null；没起来返回原因（调用方退回 spawn）；不知道起没起来返回 { unsure: 原因 }。
 function launchViaWmi(args) {
   // 上一版留下的交接文件（含完整环境变量）：不管还剩没剩，删掉
-  try { fs.rmSync(path.join(os.tmpdir(), 'agentmem-launch'), { recursive: true, force: true }); } catch { /* 下次再删 */ }
+  // 删不掉要说出来（force 下目录不存在不会抛，抛了就是真删不掉）—— 里面可能是含 API key 的环境变量（Codex 第十六轮复核）
+  try { fs.rmSync(path.join(os.tmpdir(), 'agentmem-launch'), { recursive: true, force: true }); } catch (e) {
+    log(`\n===== ${stamp()} =====\n[注意] 删不掉旧版留下的 ${path.join(os.tmpdir(), 'agentmem-launch')}（${e.code || e.message}）：`
+      + '里面可能是含 API key 的环境变量文件，请手动删除');
+  }
   try {
     const token = crypto.randomUUID();
     const vars = Object.entries({ ...process.env, AGENTMEM_LAUNCH_TOKEN: token }).map(([k, v]) => `${k}=${v}`);

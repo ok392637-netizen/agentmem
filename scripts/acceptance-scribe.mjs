@@ -676,6 +676,20 @@ ok('27 读不了 log 时候选留在 pending，不提交', held27,
   `留待重试=${/留待重试 1/.test(out27)}；候选还在=${fs.existsSync(planted27)}；进库 ${idCount(id27)} 次、调模型 ${calls().length} 次（都应为 0）`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
+// ---- 27b. 审核者本轮挂了一次，它负责的剩下那些不再叫（熔断）
+// 2026-10-10 真实库：dsh 的接口一直报 502，review 对着它连撞 100 多次，30 分钟的步骤时限被耗光。
+// 三条候选都归同一个审核者，模型一挂：只叫一次，三条都留着。
+plant('熔断第一条');
+plant('熔断第二条', { keep: true });
+plant('熔断第三条', { keep: true });
+fs.writeFileSync(MODE, 'crash', 'utf8');
+resetCalls();
+const out27b = memo(['review']);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+ok('27b 审核者挂了：本轮只试一次，剩下的直接留着', calls().length === 1 && jsons().length === 3 && /本轮不可用，跳过 2 条/.test(out27b),
+  `调模型 ${calls().length} 次（应为 1，旧逻辑 3）；候选还剩 ${jsons().length} 条（应为 3）；总结行报出跳过=${/本轮不可用，跳过 2 条/.test(out27b)}`);
+fs.rmSync(PEND, { recursive: true, force: true });
+
 // ---- 28. scribe 中途被杀（停在第二段的模型调用里），重跑既不重复产出、也不重跑已做完的那段
 // 两件事分开断言，因为它们靠的是两样不同的东西：
 //   · 不重复 —— 靠三步发布 + 开头对账（第 29、29b 条专测）；
@@ -1222,17 +1236,64 @@ const cutOk = !cutNum.cand && cutNum.calls === 2 && rejEntries().filter((r) => r
 // 两处拉开两句以上：摘段多带的那一句够不着前一处，选错了位置才会把 "a b" 带进来
 const two = quoteCase('旧配置 VALUE="a b" 不可用。中间隔一句。再隔一句。新配置 VALUE="ab" 已验证可用。', ['VALUE="ab"…已验证可用']);
 const twoOk = !!two.cand && two.cand.quotes.join('').includes('VALUE="ab" 已验证可用') && !two.cand.quotes.join('').includes('VALUE="a b"');
-const prev = quoteCase('以下配置禁止使用。\n配置参数 timeout=1000 毫秒。', ['配置参数 timeout=1000 毫秒']);
-const prevOk = !!prev.cand && prev.cand.quotes.join('').includes('以下配置禁止使用');
+// 每个场景都核对**审核者实际收到的提示**（第十六轮复核：只有第一个场景跑了 review，其余只查 pending，审核前再裁一次照样通过）
+const inPrompt = (r, s) => !!r.cand && r.cand.quotes.join('').includes(s) && r.prompt.includes(s);
+const prev = quoteCase('以下配置禁止使用。\n配置参数 timeout=1000 毫秒。', ['配置参数 timeout=1000 毫秒'], { review: true });
+const prevOk = inPrompt(prev, '以下配置禁止使用');
+// 值放在锚点后第 198 字起：上下文扩到 200 字时正好停在 1000 中间，**必须靠补完**才看得到完整值
+// （第十六轮复核：原来放在 78 字处，200 字的上下文本来就覆盖了，把补完关掉照样通过）
 const head = '本次部署所有服务的运行参数统一使用如下配置说明：';
-const widenCase = quoteCase(`${head}${'参数说明'.repeat(19)}值=1000毫秒。`, [head]);
-const widenOk = !!widenCase.cand && widenCase.cand.quotes.join('').includes('值=1000毫秒');
-const later = quoteCase('旧参数配置 timeout=1000 毫秒。新参数配置 timeout=1 毫秒。', ['参数配置 timeout=1']);
-const laterOk = !!later.cand && later.cand.quotes.join('').includes('新参数配置 timeout=1 毫秒');
-ok('29q4 原文摘段：省略的否定、上一句的否定都给出，截断数字被挡，扩展不截断值，挑对位置',
+const widenCase = quoteCase(`${head}参${'数'.repeat(196)}值=1000毫秒。`, [head], { review: true });
+const widenOk = inPrompt(widenCase, '值=1000');
+const later = quoteCase('旧参数配置 timeout=1000 毫秒。新参数配置 timeout=1 毫秒。', ['参数配置 timeout=1'], { review: true });
+const laterOk = inPrompt(later, '新参数配置 timeout=1 毫秒');
+ok('29q4 原文摘段（审核者实际收到的）：省略的否定、上一句的否定都在，截断数字被挡，扩展不截断值，挑对位置',
   negOk && cutOk && twoOk && prevOk && widenOk && laterOk,
   `省略号中间的否定在摘段和审核提示里=${negOk}；timeout=1 被挡=${cutOk}；挑了后面逐字相同的 VALUE="ab"=${twoOk}；`
-  + `上一句的「禁止使用」带上了=${prevOk}；扩展补完成 1000=${widenOk}；前一处截断、后一处合法时找到了后一处=${laterOk}`);
+  + `上一句的「禁止使用」=${prevOk}；扩展停在 1000 中间时补完=${widenOk}；前一处截断、后一处合法时找到了后一处=${laterOk}`);
+
+// ---- 29q5. 句界不能把字面值切坏：路径里的 !、闭引号后的换行、扩完重叠的区段（Codex 第十六轮复核）
+//   · C:/foo!bar!secret 里的 ! 被当成句末，摘段停在 C:/foo!bar!，后缀没了也没有 …；
+//   · 「“以下配置禁止使用。”\n配置参数…」闭引号把一个边界拆成两个，上一句没带上；
+//   · 两段扩完重叠，显示成「中间隔了 -159 字」、原文重复。
+const bang = quoteCase('配置目录路径为 C:/foo!bar!secret 不要动', ['配置目录路径为'], { review: true });
+const bangOk = inPrompt(bang, 'C:/foo!bar!secret');
+const closeQ = quoteCase('“以下配置禁止使用。”\n配置参数 timeout=2000 毫秒。', ['配置参数 timeout=2000 毫秒'], { review: true });
+const closeOk = inPrompt(closeQ, '以下配置禁止使用');
+const overlap = quoteCase(`重叠前一句。甲甲甲甲甲甲甲${'乙'.repeat(390)}丙丙丙丙丙丙。重叠后一句。`, ['甲甲甲甲甲甲甲…丙丙丙丙丙丙'], { review: true });
+const overlapOk = !!overlap.cand && !/中间隔了 -/.test(overlap.cand.quotes.join('')) && (overlap.cand.quotes.join('').match(/甲甲甲甲甲甲甲/g) || []).length === 1;
+ok('29q5 句界：路径里的 ! 不算句末、闭引号不拆边界、扩完重叠的合并', bangOk && closeOk && overlapOk,
+  `路径完整=${bangOk}；闭引号前的上一句带上了=${closeOk}；没有负的间隔、原文不重复=${overlapOk}`);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+
+// ---- 29q6. 旧版本（v2）的候选：审核前能重新摘就重新摘，摘不了就当未核对
+// Codex 第十六轮复核：v2 的摘段是用有缺陷的旧逻辑截的（1000 被截成 10），存量的 v2 候选照样被当成可信原文。
+// 会话里放一轮**没有写操作**的对话（scribe 不会去处理它），再手放两条 v2 候选指向它：一条窗口对得上、一条对不上。
+const before29q6 = fullLines(CT_FILE);
+fs.appendFileSync(CT_FILE, claudeTurn('运行参数统一使用 timeout=1000 毫秒，仅限本地', []), 'utf8');
+const v2 = (id, window) => {
+  fs.mkdirSync(PEND, { recursive: true });
+  fs.writeFileSync(path.join(PEND, `${id}.json`), JSON.stringify({
+    id, agent: 'claude', model: 'stub', title: `v2 旧摘段 ${id}`, text: '运行参数统一使用 timeout=10 毫秒。判据见 a.js', type: 'pitfall',
+    sourceFile: CT_FILE, window, quoteFormat: 'source-span-v2',
+    quotes: ['用户：运行参数统一使用 timeout=10'], modelQuotes: ['运行参数统一使用 timeout=1000'],
+  }), 'utf8');
+};
+const reviewOne = (id, window) => {
+  fs.rmSync(PEND, { recursive: true, force: true });
+  v2(id, window);
+  fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+  memo(['review']);
+  try { return fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { return ''; }
+};
+fs.writeFileSync(MODE, 'reject', 'utf8');                // 驳回：不往 log 里写东西，免得影响后面的测试
+const pReex = reviewOne(`v2a-${crypto.randomUUID()}`, [before29q6, before29q6 + 2]);
+const pBad = reviewOne(`v2b-${crypto.randomUUID()}`, [before29q6 + 500, before29q6 + 501]);
+const reexOk = pReex.includes('【原文摘段】') && pReex.includes('timeout=1000 毫秒');
+const badOk = pBad.includes('【候选给的引文】') && !pBad.includes('【原文摘段】');
+ok('29q6 旧版 v2 候选：源还在就按现在的规则重新摘段；对不上就当未核对', reexOk && badOk,
+  `重新摘出了完整的 1000=${reexOk}；窗口对不上的标成未核对=${badOk}（旧逻辑两条都把截坏的 10 当原文担保）`);
+fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---- 29q3. 旧版候选（没有回填原文）：审核提示不能把它的引文当「原文摘段」担保
