@@ -114,6 +114,8 @@ if (isReview) {
   // quote-ab：把原话里的 "a b" 抄成 "ab"（改了值）；quote-fake-tail：真实前缀后面接一个编造的「…9999」
   const quotes = fake
     ? [m.trim().slice(0, 60), '这段话在原文里根本不存在，是我自己编出来充当证据的一句话。']
+    // quote-file：引文直接从测试写好的文件里读，好精确构造反例（省略否定、截断数字、同一个值出现两次）
+    : mode === 'quote-file' ? JSON.parse(fs.readFileSync(${JSON.stringify(path.join(HOME, 'quotes.json'))}, 'utf8'))
     : mode === 'quote-ab' ? [m.trim().slice(0, 60).replace('"a b"', '"ab"')]
     : mode === 'quote-fake-tail' ? [m.trim().slice(0, 60) + '…9999']
     : [m.trim().slice(0, 60), m.trim().slice(60, 180)];
@@ -904,7 +906,9 @@ const bad29j = variants29j.filter(({ p, body }) => !(fs.existsSync(`${p}.corrupt
   && fs.readFileSync(`${p}.corrupt`, 'utf8') === body && !fs.existsSync(p) && !fs.existsSync(p.slice(0, -'.tmp'.length))));
 // memo pending 要把这种「内容完整、判断不了提交没提交」的叫「隔离」，不能叫「读不出来的坏文件」（Codex 第十三轮复核：会误导恢复）
 const pend29j = memo(['pending']);
-const labeled29j = pend29j.includes('隔离') && pend29j.includes('元数据无效的暂存') && !/坏文件 [^\n]*（读不出来/.test(pend29j);
+// 每一件都要单独列出、标成隔离（Codex 第十四轮复核：原来只查「有一行隔离」，只显示第一件也通过）
+const labeled29j = variants29j.every(({ p }) => pend29j.split('\n').some((l) => l.startsWith('隔离') && l.includes(`${path.basename(p)}.corrupt`)))
+  && !/坏文件 [^\n]*（读不出来/.test(pend29j);
 ok('29j 元数据无效的 .tmp（九种各一个）全部原样留着，不删也不发布；memo pending 标成「隔离」', bad29j.length === 0 && jsons().length === 0 && labeled29j,
   `没被原样隔离的：${bad29j.map((v) => v.what).join('、') || '无'}；被发布出来的 ${jsons().length} 条（应为 0）；`
   + `memo pending 标成隔离、没叫成读不出来的坏文件=${labeled29j}`);
@@ -1151,7 +1155,7 @@ fs.writeFileSync(MODE, 'crash-2line', 'utf8');
 const r29v3 = spawnSync(process.execPath, [CLI, 'scribe'], { env: autoEnv, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
 fs.writeFileSync(MODE, 'worthless', 'utf8');
 memo(['scribe']);
-ok('29v3 两行报错：日志里留住第一行的原因', r29v3.stderr.includes('第一行：真正的原因在这里'),
+ok('29v3 两行报错：日志里第一行的原因和最后一行都在', r29v3.stderr.includes('第一行：真正的原因在这里') && r29v3.stderr.includes('第二行：只是尾巴'),
   `stderr：${(r29v3.stderr.match(/[^\n]*模型调用失败[^\n]*/) || ['（没有调用失败那行）'])[0].slice(0, 90)}`);
 
 // ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉
@@ -1183,6 +1187,32 @@ ok('29q2 引证：留档和审核看到的是原文（"a b"），不是模型改
 fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
+// ---- 29q4. 原文摘段要带上下文、不能切断一个词、要挑逐字相同的那一处（Codex 第十四轮复核，三个反例）
+//   · 省略号吞掉否定：原文「必须为3001，绝对不能设为9999」，引文「必须为…9999」—— 摘段必须把中间那段也给出来；
+//   · 截断数字：原文 timeout=1000，引文 timeout=1 —— 切在数字中间，当作没找到（重问一次后挡掉）；
+//   · 同一个值两处：原文先有 VALUE="a b"、后有 VALUE="ab"，引文 VALUE="ab" —— 要挑后面逐字相同的那一处。
+fs.writeFileSync(MODE, 'quote-file', 'utf8');
+const quoteCase = (userText, quotes) => {
+  fs.writeFileSync(path.join(HOME, 'quotes.json'), JSON.stringify(quotes), 'utf8');
+  fs.appendFileSync(CT_FILE, claudeTurn(userText, ['Edit']), 'utf8');
+  resetCalls();
+  memo(['scribe']);
+  const c = pendingCands().find((x) => x.title.includes(userText.slice(0, 12)));
+  fs.rmSync(PEND, { recursive: true, force: true });
+  return { cand: c, calls: calls().length };
+};
+const neg = quoteCase('配置端口必须为3001，绝对不能设为9999。', ['配置端口必须为…9999']);
+const negOk = !!neg.cand && neg.cand.quotes.join('').includes('3001，绝对不能设为9999');
+const cutRejBefore = rejEntries().filter((r) => r.rejectedBy === 'script:quote').length;
+const cutNum = quoteCase('参数配置 timeout=1000 毫秒，仅用于本地。', ['参数配置 timeout=1']);
+const cutOk = !cutNum.cand && cutNum.calls === 2 && rejEntries().filter((r) => r.rejectedBy === 'script:quote').length === cutRejBefore + 1;
+const two = quoteCase('旧配置 VALUE="a b" 不可用。新配置 VALUE="ab" 已验证可用。', ['VALUE="ab"…已验证可用']);
+const twoOk = !!two.cand && two.cand.quotes.join('').includes('VALUE="ab" 已验证可用') && !two.cand.quotes.join('').includes('VALUE="a b"');
+ok('29q4 原文摘段：省略的否定一并给出、截断数字被挡、挑逐字相同的那一处', negOk && cutOk && twoOk,
+  `省略号中间的「3001，绝对不能设为」在摘段里=${negOk}；timeout=1 被挡（重问后留档 script:quote）=${cutOk}；`
+  + `挑了后面逐字相同的 VALUE="ab"=${twoOk}`);
+fs.writeFileSync(MODE, 'accept', 'utf8');
+
 // ---- 29q3. 旧版候选（没有回填原文）：审核提示不能把它的引文当「原文摘段」担保
 // 升级前产出的候选 quotes 是模型自己写的引文。新提示说「原文摘段可当事实」，套在旧候选上就又替改写过的引文担保了一次。
 // plant 放的就是这种旧格式（没有 modelQuotes）。
@@ -1191,8 +1221,10 @@ fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
 memo(['review']);
 let review29q3 = '';
 try { review29q3 = fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { /* 没审 */ }
-ok('29q3 旧版候选：审核提示标明引文没有按原文回填，不当事实', review29q3.includes('没有按原文回填') && !review29q3.includes('【原文摘段】'),
-  `标明了=${review29q3.includes('没有按原文回填')}；没冒充「原文摘段」=${!review29q3.includes('【原文摘段】')}`);
+// 整段提示都不能担保：Codex 第十四轮复核 —— 开头那句「原文摘段可以当作事实」无条件出现，下面又说「不能当事实」，原断言没管开头
+const vouches29q3 = /原文摘段可以当作事实|按位置原样摘出|【原文摘段】/.test(review29q3);
+ok('29q3 旧版候选：整段审核提示都不替它的引文担保', review29q3.includes('没有') && review29q3.includes('按原文回填') && !vouches29q3,
+  `标明了没回填=${review29q3.includes('按原文回填')}；提示里有担保原文的话=${vouches29q3}（应为 false）`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
 // ---- 29q. codex 的同一条消息记了两次（response_item + item_completed）：不管切在哪，都只送一次
