@@ -73,7 +73,9 @@ fs.appendFileSync(${JSON.stringify(STUB_LOG)}, fs.existsSync(${JSON.stringify(RE
 process.stdout.write(JSON.stringify({ worth: false, type: '', title: '', text: '', quotes: [] }) + '\\n');
 `, 'utf8');
 fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')], run: ['node', STUB, '--no-session-persistence'] },
+  // 「不落盘」「不许用工具」的参数桩都不认，但 scribe 会拒绝跑缺了它们的配置（和真实配置同构）
+  claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')],
+    run: ['node', STUB, '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--permission-mode', 'dontAsk'] },
 }, null, 2), 'utf8');
 fs.writeFileSync(path.join(HOME, 'scribemark.json'), '{}', 'utf8');   // 有水位表，auto 才肯跑
 const filler = '我先复现了一下，然后逐个排查了调用链上的几个位置，确认问题不在参数解析那一层。'.repeat(8);
