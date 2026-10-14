@@ -103,7 +103,7 @@ CREATE VIRTUAL TABLE mem USING fts5(
 
 ## 5. 迁移
 
-`D:\claude-memo\restored-20260912.sqlite` 里有 **188 条**历史记忆，要带过来。
+旧库（claude-memo 的备份 `<旧库路径>.sqlite`）里有 **188 条**历史记忆，要带过来。
 
 - 目标：`log/legacy.jsonl`，`agent` 一律写 `legacy:claude-memo`
 - **不许假装是某个 agent 写的**

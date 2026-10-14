@@ -64,8 +64,8 @@ const log = (s) => {
 // WMI 起的进程**不继承调用方的环境变量**（实测：代理 HTTPS_PROXY 只在 hook 继承来的环境里、注册表里没有，
 // 丢了它 worker 叫模型就连不上）。环境经 Win32_ProcessStartup.EnvironmentVariables 直接交过去
 // （CreateFlags 0x400 = Unicode 环境，中文、空格、引号都能原样过去 —— Codex 第十一轮复核验证过）。
-// 上一版是写进 %TEMP% 下的临时文件、worker 读完即删：Codex 第十一轮复核实测那个目录继承了 CodexSandboxUsers 的
-// 修改权限，文件里是含 API key 的完整环境，失败路径还会残留。现在不落盘。也不放命令行：命令行同一用户的任何进程都看得到。
+// 上一版是写进 %TEMP% 下的临时文件、worker 读完即删：临时目录的权限不可控，
+// 文件里却是含 API key 的完整环境，失败路径还会残留。现在不落盘。也不放命令行：命令行同一用户的任何进程都看得到。
 // 环境交给 PowerShell 用的是它自己的环境变量（AGENTMEM_LAUNCH_ENV），和 hook 本来就有的环境同一个暴露面。
 //
 // 另一个只在 WMI 起的进程里才会遇到的坑：Claude 桌面应用是 MSIX 打包的，在它里面装进 %APPDATA% 的东西

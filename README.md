@@ -94,11 +94,12 @@ kimi 和 dsh 的 `config.toml` / `settings.yaml` 里没有注入环境变量的�
 
 `scripts/bench-recall.mjs` 是这些结论的来源：14 条转述型查询（刻意避开标题用词）
 + 8 条字面型查询（粘报错串/标识符）+ 6 条真闲聊，量的是**正确那条排第几**。
+（它和 `bench-rerank.mjs` 跑在作者的私人记忆库上，开源版不含这两个脚本。）
 
 ## 迁移历史记忆
 
 ```bash
-node scripts/migrate-legacy.mjs --db D:\claude-memo\restored-20260912.sqlite
+node scripts/migrate-legacy.mjs --db <旧库路径>.sqlite
 memo reindex
 ```
 
@@ -139,7 +140,7 @@ memo pending           # 看待审的 + 被驳回的
   （那段时间的触发全来自 codex exec；claude 的 SessionEnd 不杀）。
   修法：Windows 上经 WMI（`Win32_Process.Create`）起 worker，父进程是 WMI 服务、不在宿主的 Job 里、不继承任何句柄（hook 3.5 秒正常结束）。
   WMI 起的进程不继承环境变量（代理 `HTTPS_PROXY` 只在 hook 继承来的环境里），完整环境经 `Win32_ProcessStartup.EnvironmentVariables`
-  直接交过去（Unicode），**不落盘、不放命令行**（环境里有 API key；上一版的临时文件所在目录继承了 `CodexSandboxUsers` 的修改权限）。
+  直接交过去（Unicode），**不落盘、不放命令行**（环境里有 API key；临时目录的权限不可控）。
   worker 用一个随机令牌核对环境交到了没有，没交到就不跑、在 `--home` 指的库里报出来。WMI 起不来就退回 spawn 并在 auto.log 记一笔。
   闸：`node scripts/acceptance-detach.mjs` —— 自己造一个 kill-on-close 的 Job 宿主（`scripts/jobhost.ps1`）。对照组证明它确实会杀
   普通 detached 子进程；实验组用屏障：宿主退出后 worker 必须还停在模型调用里、进程活着，放行后才跑完。
