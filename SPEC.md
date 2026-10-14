@@ -1,6 +1,6 @@
 # agentmem — 多 agent 共享记忆（本地，最小实现）
 
-> 作者：罗其立 · 规格：Claude Opus 5 · 实现：Codex
+> 作者：bokily · 规格：Claude Opus 5 · 实现：Codex
 > 硬约束：**代码量最小，只做最基础功能。** 每加一个功能都要先问「不做会死吗」。
 
 ## 0. 它解决什么
