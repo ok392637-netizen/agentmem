@@ -118,7 +118,7 @@
 ## 查询
 
 ```
-memo history <路径或目录> [--grep 文本] [--agent kimi] [--since 2026-10-01] [--limit 20] [--diff] [--raw] [--unknown]
+memo history <路径或目录> [--grep 文本] [--by kimi] [--since 2026-10-01] [--limit 20] [--diff] [--raw] [--unknown]
 ```
 
 - 匹配：按路径**分段**比较（`C:\repo` 不匹配 `C:\repo2`）；win32 路径不分大小写、`/` `\` 等价；posix 路径（WSL、Linux）原样比较、不互相映射。

@@ -17,6 +17,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import Database from 'libsql';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
+import { cmdHistoryScan, cmdHistoryQuery, cmdHistoryProbe, cmdHistoryRedact } from '../lib/chain.mjs';
 import { appendVerified, completeLines } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
@@ -597,6 +598,9 @@ async function main() {
       '      首次务必先跑 --init：把水位对到当前末尾，否则会回溯全部历史会话',
       '  memo review [--limit N]                      交给**另一个家族**的模型审，通过才进库',
       '  memo pending                                 看待审的和被驳回的',
+      '  memo history <路径> [--grep 文本] [--by agent] [--since 日期] [--limit N] [--diff] [--raw] [--unknown]',
+      '                                               这个文件被哪个 agent、什么时候、在什么上下文里改过（只读）',
+      '  memo history --scan | --probe | --redact <id>  扫各家会话记录建索引 / 自检覆盖 / 清掉一条误存的摘要',
       '',
       '  身份来自环境变量 AGENTMEM_AGENT，或 --agent <名字>。没有默认值。',
       `  数据在 ${ROOT}`,
@@ -619,7 +623,12 @@ async function main() {
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
     case 'review': return await cmdReview(SCRIBE_CTX, args);
     case 'pending': return cmdPending(SCRIBE_CTX);
-    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending`);
+    case 'history':
+      if (args.scan) return await cmdHistoryScan(ROOT);
+      if (args.probe) return cmdHistoryProbe(ROOT);
+      if (typeof args.redact === 'string') return await cmdHistoryRedact(ROOT, args.redact);
+      return cmdHistoryQuery(ROOT, args);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history`);
   }
 }
 

@@ -151,6 +151,7 @@ const SECRETS = [
   'Server=x;User Id=sa;Password=SECRETADO;',
   'client_secret=SECRETCS',
   'MY_TOKEN="SECRETTOK"',
+  '请把端口改成 3001，token=SECRETZH1，然后重启',   // 中文标点挨着键名
 ];
 const leaks = SECRETS.filter((s) => redact(s).includes('SECRET'));
 ok('R1 各类密钥格式都被抹掉', leaks.length === 0,

@@ -189,14 +189,15 @@ log(`[环境] ${NET_VARS.map((k) => {
   if (v === undefined) return `${k}=无`;
   return /PROXY$/.test(k) && k !== 'NO_PROXY' ? `${k}=${v.replace(/\/\/[^@/]*@/, '//')}` : `${k}=有`;
 }).join(' ')} DEEPSEEK_API_KEY=${process.env.DEEPSEEK_API_KEY ? '有' : '无'}`);
-for (const step of ['scribe', 'review']) {
+// history --scan 排在最前：它不叫模型、每轮最多 5 分钟、用自己的锁（见 lib/chain.mjs），不耽误后面两步
+for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['review']]) {
   const t0 = Date.now();
   try {
     // spawnSync 而不是 execFileSync：后者成功时**只给 stdout**，stderr 直接丢掉。
     // 而 scribe/review 把「模型调用失败」「审核者不可用」都写在 stderr、步骤本身照样退出 0 ——
     // 于是 claude CLI 掉了登录之后，auto.log 只写「调模型 1 次、新候选 0 条」，
     // 跟「没东西可记」一模一样，失败是绿色的（2026-10-08 发现）。
-    const r = spawnSync(process.execPath, [CLI, step], {
+    const r = spawnSync(process.execPath, [CLI, step, ...stepArgs], {
       // 身份对 scribe/review 无关紧要（归属来自 scribes.json），但 CLI 要求必须有。
       env: { ...process.env, AGENTMEM_AGENT: AGENT },
       encoding: 'utf8',

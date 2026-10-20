@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
+    "acorn": "8.14.0",
     "libsql": "^0.5.29"
   }
 }
