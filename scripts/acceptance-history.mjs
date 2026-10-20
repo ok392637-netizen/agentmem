@@ -121,5 +121,49 @@ const want = (await import('node:crypto')).createHash('sha256').update(Buffer.fr
 ok('H9 多字节字符跨帧按字节拼；哈希不含行尾 \\r', h9.lines.length === 1 && h9.lines[0].text === '{"t":"中文"}' && h9.lines[0].hash === want,
   `读出 ${JSON.stringify(texts(h9))}；哈希相符=${h9.lines[0] && h9.lines[0].hash === want}`);
 
+// ---- R 脱敏（lib/redact.mjs）
+const { redact, clip } = await import(pathToFileURL(path.join(REPO, 'lib', 'redact.mjs')).href);
+// 每条样本里含 SECRET 的那一段是要被抹掉的；抹完之后整条文本里不许再有 SECRET
+const SECRETS = [
+  '-----BEGIN RSA PRIVATE KEY-----\nMIIEowSECRETBODYline1\nline2SECRET\n-----END RSA PRIVATE KEY-----',
+  'key file:\n-----BEGIN PRIVATE KEY-----\nMIIEvSECRETBODY（被截断，没有 END）',
+  'Authorization: Basic SECRETdXNlcjpwYXNz',
+  'curl -H "Authorization: Bearer abcdefSECRET123456" https://x',
+  'Cookie: sid=SECRETCOOKIE; other=1',
+  // 下面三条只有专门的请求头规则抹得掉（通用的「键名=值」规则够不着）：变异验证时去掉那条规则必须红
+  'the header value is Bearer abcdefSECRET123456',
+  'Cookie: a=1; sid=SECRETCOOKIE2',
+  'X-API-Key: abc,SECRETXAPI',
+  'Set-Cookie: SESSION=SECRETSET; Path=/',
+  'X-API-Key: SECRETXAPI123',
+  'key is sk-proj-SECRETabcdefghijklmnop ok',
+  'ghp_SECRETabcdefghijklmnopqrstu',
+  'github_pat_SECRET_abcdefghijklmnopqrstuv',
+  'aws AKIASECRETABCDEFGHIJ here',
+  'xoxb-1234-SECRETslack',
+  'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJTRUNSRVQifQ.SECRETsignature123',
+  'postgres://admin:SECRETPW@db.example.com:5432/app',
+  'https://x.blob.core.windows.net/c?sv=2020&sig=SECRETSIG&se=1',
+  'https://api.example.com/v1?access_token=SECRETAT&x=1',
+  '{"db_password": "SECRETJSON", "user": "a"}',
+  'api_key: "SECRETYAML"',
+  'export OPENAI_API_KEY=SECRETENV123',
+  'Server=x;User Id=sa;Password=SECRETADO;',
+  'client_secret=SECRETCS',
+  'MY_TOKEN="SECRETTOK"',
+];
+const leaks = SECRETS.filter((s) => redact(s).includes('SECRET'));
+ok('R1 各类密钥格式都被抹掉', leaks.length === 0,
+  `${SECRETS.length} 条样本，没抹干净 ${leaks.length} 条${leaks.length ? `：${leaks.map((s) => JSON.stringify(redact(s)).slice(0, 80)).join(' | ')}` : ''}`);
+const PLAIN = ['author: Alice Zhang', 'passthrough: true', 'the token budget is large', 'password reset flow is broken', 'tokenizer: bpe', 'C:\\Users\\a\\secret-notes\\readme.md 打不开'];
+const hurt = PLAIN.filter((s) => redact(s) !== s);
+ok('R2 普通文本不被误伤（作者名、passthrough、句子里的 token / password、路径）', hurt.length === 0,
+  `${PLAIN.length} 条，被改动 ${hurt.length} 条${hurt.length ? `：${hurt.map((s) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);
+// 先脱敏再截短：密钥正好跨在截断点上，截完不能剩下半截
+const edge = `${'x'.repeat(190)} sk-SECRETabcdefghijklmnop 后面还有`;
+const c = clip(edge, 200);
+ok('R3 先脱敏再截短：跨在截断点上的密钥不留半截', !c.includes('SECRET') && !c.includes('sk-S') && c.endsWith('…') && c.length === 201,
+  `截后 ${c.length} 字；尾部 ${JSON.stringify(c.slice(-20))}`);
+
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 process.exit(results.every((r) => r.pass) ? 0 : 1);
