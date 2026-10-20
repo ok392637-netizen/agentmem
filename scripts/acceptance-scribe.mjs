@@ -42,9 +42,8 @@ const input = fs.readFileSync(0, 'utf8');
 const isReview = input.includes('【待审记忆】');
 // 把两种调用各自收到的 prompt 落盘，供「审核者看到的源 == scribe 看到的窗口」那条断言比对
 fs.writeFileSync(${JSON.stringify(HOME)} + (isReview ? '/last-review.txt' : '/last-scribe.txt'), input, 'utf8');
-// 配置里带 {prompt} 时提示还会经命令行再来一份（dsh 就是这样收的）：留底，好核对它和 stdin 那份一字不差
-const argvPrompt = process.argv.slice(3).find((a) => a.includes('【'));
-if (argvPrompt !== undefined) fs.writeFileSync(${JSON.stringify(HOME)} + '/argv-prompt.txt', argvPrompt, 'utf8');
+// 收到的完整命令行参数也留底（每家一份，记最后一次）：命令由 agentmem 生成，验收直接核对「不落盘」「不许用工具」的参数到没到
+fs.writeFileSync(${JSON.stringify(HOME)} + '/argv-' + who + '.json', JSON.stringify(process.argv.slice(3)), 'utf8');
 // 每一次 scribe 调用的输入都追加留底：大窗口分段之后，要看「每一段都真的交给了模型」，只看最后一次不够
 if (!isReview) fs.appendFileSync(${JSON.stringify(HOME)} + '/all-scribe.txt', input + '\\n=====\\n', 'utf8');
 if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1); }
@@ -152,19 +151,17 @@ if (isReview) {
 fs.writeFileSync(MODE, 'accept', 'utf8');
 
 // ---------------------------------------------------------------- 配置
-// 桩也必须带上「不落盘」开关 —— runModel 对它是硬拦截，不带就不许调。
-// 桩本身不认这个参数，但它就该在这里：测试用的命令行和真实的必须同构，
-// 否则「真实配置漏了开关」这件事测试根本碰不到。
-const NO_PERSIST = { claude: '--no-session-persistence', codex: '--ephemeral' };
-// 「不许用工具」的参数同理（见 scribe.mjs 的 NO_TOOLS）：桩不认，但真实配置漏了它们必须被拦下
-const NO_TOOLS_ARGS = {
-  claude: ['--tools', '', '--strict-mcp-config', '--permission-mode', 'dontAsk'],
-  codex: ['-s', 'read-only'],
-};
-const runOf = (who) => ['node', STUB, who, NO_PERSIST[who], ...NO_TOOLS_ARGS[who]];
+// 配置里每家只写 runner（命令由 agentmem 生成，见 scribe.mjs 的 RUNNERS）。验收用 AGENTMEM_RUNNER_EXEC
+// 把**可执行文件那一段**换成桩，后面的参数照样由 agentmem 生成 —— 桩收到的就是真实会收到的参数（第 14b 条核对）。
+// 设在本进程的环境里：所有子进程（memo、auto）都继承它。deepseek / kimi 换成桩时第三个参数是 dsh / kimi（桩按它认是谁）。
+process.env.AGENTMEM_RUNNER_EXEC = JSON.stringify({
+  claude: ['node', STUB, 'claude'], codex: ['node', STUB, 'codex'], deepseek: ['node', STUB, 'dsh'], kimi: ['node', STUB, 'kimi'],
+});
+const RUNNER_OF = { claude: 'claude', codex: 'codex', dsh: 'deepseek' };
+const cfgOf = (who, transcripts) => ({ model: 'stub', format: who, transcripts, runner: RUNNER_OF[who] });
 fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')], run: runOf('claude') },
-  codex: { model: 'stub', format: 'codex', transcripts: [path.join(XT, '*.jsonl')], run: runOf('codex') },
+  claude: cfgOf('claude', [path.join(CT, '*.jsonl')]),
+  codex: cfgOf('codex', [path.join(XT, '*.jsonl')]),
 }, null, 2), 'utf8');
 
 // ---------------------------------------------------------------- 夹具
@@ -352,53 +349,72 @@ memo(['scribe']);
 ok('13 判定「不值得记」时不重试', calls().length === 1 && countDir('pending') === 0,
   `模型答 worth=false → 只调 ${calls().length} 次，没有第二次`);
 
-// ---- 14. run 里缺「不落盘」开关时必须拒绝调用（回归：这个坑真的踩了）
-// 少了它，scribe 每问一次就在用户的会话列表里留一条「你是记忆记录员…」，
-// 而且那些会话落在 ~/.claude/projects/ 下 —— 正是 scribe 自己要扫的目录，会回流。
-// 实测两天开发就塞进去 27 条 claude 会话 + 23 个 codex rollout。
-// 污染是**静默**的：不报错、不变慢，等被发现时已经几十条了，所以做成硬拦截而不是警告。
+// ---- 14. 配置写不了命令：旧格式（run 数组）、不认识的 runner 都拒绝调模型
+// 原来让配置自由写 run 数组、再检查里面有没有「不落盘」「不许用工具」的参数 —— Codex 第十九轮复核：
+// 换个 agent 名字就不检查了；--tools "" 后面再加一个 --tools Bash，工具就回来了。现在命令由 agentmem 生成，
+// 配置里只能选 runner。这条测「写不进去」：旧格式、不认识的 runner、名字改成别的，都在调模型之前拦下。
 const cfgPath = path.join(HOME, 'scribes.json');
 const goodCfg = fs.readFileSync(cfgPath, 'utf8');
-const broken = JSON.parse(goodCfg);
-broken.claude.run = ['node', STUB, 'claude'];          // 故意拿掉开关
-fs.writeFileSync(cfgPath, JSON.stringify(broken, null, 2), 'utf8');
-fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
-fs.appendFileSync(CT_FILE, claudeTurn('索引坏了直接删掉重建而不是增量修复', ['Write']), 'utf8');
-let guardMsg = '';
-try { guardMsg = memo(['scribe']); } catch (e) { guardMsg = String(e.stdout || '') + String(e.stderr || ''); }
-const blocked = countDir('pending') === 0 && /no-session-persistence/.test(guardMsg);
-fs.writeFileSync(cfgPath, goodCfg, 'utf8');            // 复原
-ok('14 缺「不落盘」开关时拒绝调模型', blocked,
-  `拿掉 --no-session-persistence → 不产出候选且报出缺失项；`
-  + `提示：${(guardMsg.match(/缺 --[a-z-]+/) || ['无'])[0]}`);
-
-// ---- 14b. 缺「不许用工具」的参数时同样拒绝调模型（scribe 和 review 走同一个检查，这里测 scribe）
-// 2026-10-12 事故：scribe 叫的 claude -p 带着全部工具，对着会话片段里的一份复核报告改了 agentmem 自己的代码。
-// claude 拿掉 --tools ""、codex 拿掉 -s read-only，各测一次；只看「不产出候选 + 报出缺哪个 + 一次模型都没叫」。
-const toolCases = [
-  ['claude', (r) => r.filter((x, i) => !(x === '--tools' || (x === '' && r[i - 1] === '--tools')))],
-  ['codex', (r) => r.filter((x, i) => !(x === '-s' || (x === 'read-only' && r[i - 1] === '-s')))],
-].map(([who, strip]) => {
+const scribeSpawn = () => spawnSync(process.execPath, [CLI, 'scribe'], {
+  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: path.join(os.homedir(), '.agentmem', 'model-cache') },
+  encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const guardCases = [
+  ['旧格式', (c) => { c.claude.run = ['node', STUB, 'claude']; }, /claude 还是旧格式/],
+  ['不认识的 runner', (c) => { c.claude.runner = 'shell'; }, /claude 的 runner="shell" 不认识/],
+  // 换个名字、自己写命令：名字不再决定检查什么，run 照样不认
+  ['改名 + 自己写命令', (c) => { c.claudeSmall = { ...c.claude, run: ['claude.cmd', '-p'] }; delete c.claude; }, /claudeSmall 还是旧格式/],
+].map(([name, mutate, want]) => {
   const cfg = JSON.parse(goodCfg);
-  cfg[who].run = strip(cfg[who].run);
+  mutate(cfg);
   fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
   fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
-  fs.appendFileSync(who === 'claude' ? CT_FILE : XT_FILE, who === 'claude'
-    ? claudeTurn(`缺工具开关时不许跑 ${who}`, ['Write']) : codexTurn(`缺工具开关时不许跑 ${who}`, 'apply_patch'), 'utf8');
+  fs.appendFileSync(CT_FILE, claudeTurn(`配置写不了命令：${name}`, ['Write']), 'utf8');
   resetCalls();
-  const r = spawnSync(process.execPath, [CLI, 'scribe'], {
-    env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache' },
-    encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  const said = `${r.stdout}${r.stderr}`;
+  const r = scribeSpawn();
   fs.writeFileSync(cfgPath, goodCfg, 'utf8');
-  const want = who === 'claude' ? /claude 缺 --tools ""/ : /codex 缺 -s read-only/;
-  return [who, countDir('pending') === 0 && calls().length === 0 && want.test(said), said.match(/缺 [^；。\n]+/)?.[0] || '没报缺失'];
+  const said = `${r.stdout}${r.stderr}`;
+  return [name, r.status !== 0 && countDir('pending') === 0 && calls().length === 0 && want.test(said), said.match(/配置有误：[^。\n]+/)?.[0] || '没报配置错误'];
 });
-memo(['scribe']);                                        // 复原配置后把上面追加的两轮正常做掉，别留给后面
+memo(['scribe']);                                        // 复原配置后把上面追加的几轮正常做掉，别留给后面
 fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
-ok('14b 缺「不许用工具」的参数时拒绝调模型（claude 的 --tools ""、codex 的只读沙盒）', toolCases.every(([, pass]) => pass),
-  toolCases.map(([who, pass, msg]) => `${who}：拦下=${pass}（${msg}）`).join('；'));
+ok('14 配置写不了命令：旧格式、不认识的 runner、改名后自己写命令，都在调模型之前拦下', guardCases.every(([, pass]) => pass),
+  guardCases.map(([name, pass, msg]) => `${name}：拦下=${pass}（${msg}）`).join('；'));
+
+// ---- 14b. 生成的命令里「不落盘」「不许用工具」的参数确实到了模型进程，配置里多写的东西进不去
+// 桩把收到的完整参数落盘（argv-<谁>.json），这里直接核对。2026-10-12 事故：scribe 叫的 claude -p 带着全部工具，
+// 对着会话片段里的一份复核报告改了 agentmem 自己的代码。只看「配置里有没有写某个参数」测不到参数真的送到了。
+const want14 = {
+  claude: ['-p', '--no-session-persistence', '--model', 'stub', '--tools', '', '--strict-mcp-config',
+    '--permission-mode', 'dontAsk', '--disable-slash-commands', '--settings', '{"disableAllHooks":true}'],
+};
+const argvOf = (who) => { try { return JSON.parse(fs.readFileSync(path.join(HOME, `argv-${who}.json`), 'utf8')); } catch { return null; } };
+for (const w of ['claude', 'codex']) fs.rmSync(path.join(HOME, `argv-${w}.json`), { force: true });
+{
+  // 配置里塞一些想加参数的字段：一律不认
+  const cfg = JSON.parse(goodCfg);
+  cfg.claude.args = ['--tools', 'Bash'];
+  cfg.claude.extraArgs = ['--tools', 'Bash'];
+  cfg.codex.args = ['--enable', 'apps'];
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), 'utf8');
+}
+fs.appendFileSync(CT_FILE, claudeTurn('核对送到模型进程的参数', ['Write']), 'utf8');
+fs.appendFileSync(XT_FILE, codexTurn('核对送到 codex 的参数', 'apply_patch'), 'utf8');
+fs.writeFileSync(MODE, 'accept', 'utf8');
+memo(['scribe']);
+memo(['review']);
+fs.writeFileSync(cfgPath, goodCfg, 'utf8');
+const gotClaude = argvOf('claude');
+const gotCodex = argvOf('codex');
+const claudeOk = JSON.stringify(gotClaude) === JSON.stringify(want14.claude);
+const pairs = (a, k) => (a || []).flatMap((x, i) => (x === k ? [a[i + 1]] : []));
+const codexOk = !!gotCodex && gotCodex[0] === 'exec' && gotCodex.includes('--ephemeral') && gotCodex.includes('--ignore-user-config')
+  && pairs(gotCodex, '-s').join() === 'read-only' && ['apps', 'plugins', 'computer_use', 'browser_use', 'hooks'].every((f) => pairs(gotCodex, '--disable').includes(f))
+  && !gotCodex.includes('--enable') && gotCodex[gotCodex.length - 1] === '-';
+fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
+ok('14b 模型进程收到的参数：claude 一字不差是那一组（不落盘、无工具、无 MCP、无 hook），codex 只读 + 不读用户配置 + 关掉各类工具',
+  claudeOk && codexOk,
+  `claude 参数一致=${claudeOk}（收到 ${JSON.stringify(gotClaude).slice(0, 160)}）；codex=${codexOk}（${JSON.stringify(gotCodex).slice(0, 120)}…）`);
 
 // ---- 15. 两个 review 同时跑，同一个候选只能进库一次（回归：真的重复了）
 // 原先流程是「读 pending → 叫模型（30 秒）→ 写 log → 删文件」，那 30 秒里
@@ -764,23 +780,18 @@ resetCalls();
 const r27b = runReview();
 const n27b = whoCalled('codex');
 const b27 = n27b === 4 && jsons().length === 2 && !/本轮不可用/.test(r27b.stdout);
-// (c) 坏候选在前：提示拼不出（quotes 不是数组）、提示超长（审核者经命令行收提示）—— 只扣下它们，不算审核者挂了。
-// 后面两条好候选照样要叫两次模型（这次模型真挂，所以叫满两次才熔断）。
+// (c) 坏候选在前：提示拼不出（quotes 不是数组）、这一条的进程起不来（故障注入：提示里带记号就报 ENAMETOOLONG）
+// —— 只扣下它们，不算审核者挂了。后面两条好候选照样要叫两次模型（这次模型真挂，所以叫满两次才熔断）。
 fs.rmSync(PEND, { recursive: true, force: true });
-const cfg27 = fs.readFileSync(path.join(HOME, 'scribes.json'), 'utf8');
-const argvCfg = JSON.parse(cfg27);
-argvCfg.codex.run = [...runOf('codex'), '{prompt}'];
-fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify(argvCfg, null, 2), 'utf8');
 plantAs('c1', 'claude', { quotes: '不是数组' });
-plantAs('c2', 'claude', { text: '超长'.repeat(20000) });
+plantAs('c2', 'claude', { text: '这一条带着记号 C2-CAND-ERR，它的进程起不来' });
 plantAs('c3', 'claude');
 plantAs('c4', 'claude');
 fs.writeFileSync(MODE, 'crash', 'utf8');
 resetCalls();
-const r27c = runReview();
-fs.writeFileSync(path.join(HOME, 'scribes.json'), cfg27, 'utf8');
+const r27c = runReview({ AGENTMEM_FAULT: 'candidate-error:C2-CAND-ERR' });
 const n27c = whoCalled('codex');
-const c27 = n27c === 2 && jsons().length === 4 && /拼不出审核提示/.test(r27c.stderr) && /PROMPT_TOO_LONG|送不出去/.test(r27c.stderr);
+const c27 = n27c === 2 && jsons().length === 4 && /拼不出审核提示/.test(r27c.stderr) && /送不出去/.test(r27c.stderr);
 const c27left = jsons().length;
 // (d) 失败和成功交替：连续计数总被清零，但失败累计耗时到预算（2 × 单次超时）也要熔断（第十八轮 C）。
 // 超时调成 1.5 秒；codex 第 1、3… 次卡住被杀，第 2 次正常 → 第 3 次失败时累计 ≥ 3 秒，后面三条不再叫。
@@ -798,19 +809,18 @@ fs.writeFileSync(MODE, 'accept', 'utf8');
 resetCalls();
 const r27e = runReview({ AGENTMEM_FAULT: 'model-enametoolong' });
 const e27 = jsons().length === 3 && (r27e.stderr.match(/送不出去/g) || []).length === 3 && !/不可用/.test(`${r27e.stdout}${r27e.stderr}`);
-// (f) 配置里直接写 cmd.exe /c x.cmd：载体是 cmd，上限 8191 —— 8200 字的提示要在启动前拦下，不能交给 cmd 报「命令行太长」
-// 再被当成审核者挂了（第十八轮 C）
+// (f) 经 .cmd 包装（真实的 claude.cmd / codex.cmd 都是）送提示：走标准输入，cmd 碰不到它 ——
+// 换行、%PATH%、$& $'、引号、^ & | > < 原样到达。原来 dsh 的提示走命令行时，cmd 会在第一个换行处截断、还会展开 %变量%。
 fs.rmSync(PEND, { recursive: true, force: true });
 const STUB_CMD = path.join(HOME, 'stub.cmd');
 fs.writeFileSync(STUB_CMD, `@node "${STUB}" %*\r\n`, 'utf8');
-const cmdCfg = JSON.parse(cfg27);
-cmdCfg.codex.run = ['cmd.exe', '/c', STUB_CMD, 'codex', ...cmdCfg.codex.run.slice(3), '{prompt}'];
-fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify(cmdCfg, null, 2), 'utf8');
-plantAs('f1', 'claude', { text: 'a'.repeat(8200) });
+const tricky = "第一行\n第二行 %PATH% 和 $& $' 还有 \"引号\" ^ & | > < 结尾";
+plantAs('f1', 'claude', { text: tricky });
 resetCalls();
-const r27f = runReview();
-fs.writeFileSync(path.join(HOME, 'scribes.json'), cfg27, 'utf8');
-const f27 = whoCalled('codex') === 0 && /PROMPT_TOO_LONG/.test(r27f.stderr) && !/不可用/.test(r27f.stderr);
+fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+const r27f = runReview({ AGENTMEM_RUNNER_EXEC: JSON.stringify({ ...JSON.parse(process.env.AGENTMEM_RUNNER_EXEC), codex: [STUB_CMD, 'codex'] }) });
+const gotF = (() => { try { return fs.readFileSync(path.join(HOME, 'last-review.txt'), 'utf8'); } catch { return ''; } })();
+const f27 = whoCalled('codex') === 1 && gotF.includes(tricky);
 // (g) 一轮的时间预算用完：不再开始新的调用，剩下的原地留着，总结行说出来
 fs.rmSync(PEND, { recursive: true, force: true });
 for (const n of ['g1', 'g2']) plantAs(n, 'claude');
@@ -824,7 +834,7 @@ ok('27b 熔断：连续失败两次 / 失败累计超时才熔断、只熔断那
   + `(b) codex 叫 ${n27b} 次（应为 4）：${r27b.stdout.trim().split('\n').pop().slice(0, 60)}；`
   + `(c) codex 叫 ${n27c} 次（应为 2）、候选剩 ${c27left}（应为 4）=${c27}；`
   + `(d) 交替超时：codex 叫 ${n27d} 次（应为 3）=${d27}；(e) 运行时 ENAMETOOLONG 不计数=${e27}；`
-  + `(f) cmd.exe 载体按 8191 拦=${f27}；(g) 时间预算=${g27}；`
+  + `(f) 经 .cmd 包装提示原样到达=${f27}；(g) 时间预算=${g27}；`
   + `stderr(c)：${r27c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 
@@ -967,8 +977,8 @@ const DSH_DIR = path.join(HOME_G, 'dsh');
 fs.mkdirSync(DSH_DIR, { recursive: true });
 fs.writeFileSync(path.join(DSH_DIR, 'session-broken.json'), '{"record": {"rows": ', 'utf8');   // dsh 正重写到一半
 fs.writeFileSync(path.join(HOME_G, 'scribes.json'), JSON.stringify({
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(HOME_G, 'none', '*.jsonl')], run: runOf('claude') },
-  dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(DSH_DIR, '*.json')], run: ['node', STUB, 'dsh'] },
+  claude: cfgOf('claude', [path.join(HOME_G, 'none', '*.jsonl')]),
+  dsh: cfgOf('dsh', [path.join(DSH_DIR, '*.json')]),
 }, null, 2), 'utf8');
 const r29g = spawnSync(process.execPath, [CLI, 'scribe', '--init'], {
   env: { ...autoEnv, AGENTMEM_HOME: HOME_G }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
@@ -1311,116 +1321,126 @@ memo(['scribe']);
 ok('29v3 两行报错：日志里第一行的原因和最后一行都在', r29v3.stderr.includes('第一行：真正的原因在这里') && r29v3.stderr.includes('第二行：只是尾巴'),
   `stderr：${(r29v3.stderr.match(/[^\n]*模型调用失败[^\n]*/) || ['（没有调用失败那行）'])[0].slice(0, 90)}`);
 
-// ---- 29v4. 经命令行收提示的模型（dsh 就是这样）：段按命令行预算切，切出来的每段都送得出去；真送不出去也不跳过
-// 第十七轮：超长的段直接跳过、水位越过 —— 这段一个字都没送出去，却被当成「看过、不值得记」（第十八轮复核 D）。
-const cfg29v4 = fs.readFileSync(path.join(HOME, 'scribes.json'), 'utf8');
-const argv29v4 = JSON.parse(cfg29v4);
-argv29v4.claude.run = [...runOf('claude'), '{prompt}'];
-const useArgv = () => fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify(argv29v4, null, 2), 'utf8');
-const usePlain = () => fs.writeFileSync(path.join(HOME, 'scribes.json'), cfg29v4, 'utf8');
+// ---- 29v4. 一段的进程起不来：不跳过 —— 这个文件停在这一段、水位不动，别的文件照常做；重问提示不被错引文撑爆
+// 第十七轮：送不出去的段直接跳过、水位越过 —— 这段一个字都没送出去，却被当成「看过、不值得记」（第十八轮复核 D）。
 const scribeRun = (env = {}) => spawnSync(process.execPath, [CLI, 'scribe'], {
   env: { ...autoEnv, ...env }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
 const readOr = (f, d) => { try { return fs.readFileSync(f, 'utf8'); } catch { return d; } };
-// (a) 两轮各 9000 个 "：按字数合起来不到 24000，按转义后的长度放不进一条命令行 → 切成两段，两段都送到，下一轮不重做
-useArgv();
-fs.appendFileSync(CT_FILE, claudeTurn(`引号很多的第一轮：${'"'.repeat(9000)}`, ['Edit'])
-  + claudeTurn(`引号很多的第二轮：${'"'.repeat(9000)}`, ['Edit']), 'utf8');
-fs.writeFileSync(MODE, 'worthless', 'utf8');
-resetCalls();
-const r29v4a = scribeRun();
-const n29v4a = calls().length;
-resetCalls();
-scribeRun();
-const a29v4 = n29v4a === 2 && calls().length === 0 && !/送不出去|只看了它的尾部/.test(r29v4a.stderr);
-// (b) 真送不出去（故障注入：提示里带某个记号就报 PROMPT_TOO_LONG）：这个文件停在这一段、水位不动，别的文件照常做；
-//     故障消失后下一轮把这一段接着做掉
+// (b) 故障注入：提示里带某个记号，这一条的进程就起不来（ENAMETOOLONG）。故障消失后下一轮把这一段接着做掉
 const CT2 = path.join(CT, 'sess9-v4b.jsonl');   // 排在 sess1 后面：卡住的文件先处理，才测得到「卡住不连累后面的文件」
 const before29v4b = markOf(CT_FILE);
 fs.appendFileSync(CT_FILE, claudeTurn('记号 STUCK-MARK 这一段送不出去', ['Edit']), 'utf8');
 fs.writeFileSync(CT2, claudeTurn('另一个会话 OTHER-MARK 照常处理', ['Edit']), 'utf8');
+fs.writeFileSync(MODE, 'worthless', 'utf8');
 fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
-const r29v4b = scribeRun({ AGENTMEM_FAULT: 'prompt-too-long:STUCK-MARK' });
+const r29v4b = scribeRun({ AGENTMEM_FAULT: 'candidate-error:STUCK-MARK' });
 const allB = readOr(path.join(HOME, 'all-scribe.txt'), '');
 const b1 = /送不出去.*水位不动/.test(r29v4b.stderr) && markOf(CT_FILE) === before29v4b && allB.includes('OTHER-MARK');
 fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
 scribeRun();
 const allC = readOr(path.join(HOME, 'all-scribe.txt'), '');
 const b2 = allC.includes('STUCK-MARK') && markOf(CT_FILE) > before29v4b;
-// (c) 模型给了一段 35000 字、原文里没有的引文：重问提示里只附前 1000 字，重问照常送出去
+// (c) 模型给了一段 35000 字、原文里没有的引文：重问提示里只附前 1000 字
 fs.writeFileSync(MODE, 'quote-huge', 'utf8');
 fs.appendFileSync(CT_FILE, claudeTurn('重问提示不能被错引文撑爆', ['Edit']), 'utf8');
-fs.rmSync(path.join(HOME, 'argv-prompt.txt'), { force: true });
 resetCalls();
-const r29v4d = scribeRun();
-const lastArgv = readOr(path.join(HOME, 'argv-prompt.txt'), '');
-const c29v4 = calls().length === 2 && lastArgv.includes('你刚才给的引证') && lastArgv.includes('…（后面略）') && !/送不出去/.test(r29v4d.stderr);
-usePlain();
+scribeRun();
+const lastIn = readOr(path.join(HOME, 'last-scribe.txt'), '');
+const c29v4 = calls().length === 2 && lastIn.includes('你刚才给的引证') && lastIn.includes('…（后面略）') && lastIn.length < 20000;
 fs.writeFileSync(MODE, 'worthless', 'utf8');
-ok('29v4 经命令行收提示：按转义后的长度切段、每段都送到；送不出去的段水位不动、别的文件照常做；重问提示不被错引文撑爆',
-  a29v4 && b1 && b2 && c29v4,
-  `(a) 两段都送到=${a29v4}（第一轮调 ${n29v4a} 次，应为 2）；(b) 停在送不出去的那段、别的文件照做=${b1}，`
-  + `下一轮接着做掉=${b2}；(c) 重问送出去且错引文被截短=${c29v4}；`
-  + `stderr：${(r29v4a.stderr + r29v4b.stderr + r29v4d.stderr).replace(/\s+/g, ' ').slice(0, 200)}`);
+ok('29v4 一段的进程起不来：这个文件停在这一段、水位不动、别的文件照常做，下一轮接着做；重问提示里的错引文被截短',
+  b1 && b2 && c29v4,
+  `(b) 停在那段、别的文件照做=${b1}，下一轮接着做掉=${b2}；(c) 重问送出去且错引文被截短=${c29v4}（重问提示 ${lastIn.length} 字）；`
+  + `stderr：${r29v4b.stderr.replace(/\s+/g, ' ').slice(0, 160)}`);
 
-// ---- 29v5. 经命令行收的提示必须和原文一字不差：会话里的 $& $' $` 不能被当成替换模式展开
-// String.replace 的第二个参数是字符串时，$& 会变成「匹配到的 {prompt}」、$' 变成空 —— 送给 dsh 的提示被悄悄改了。
-argv29v4.claude.run = [...runOf('claude'), '{prompt}'];
-fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify(argv29v4, null, 2), 'utf8');
-fs.appendFileSync(CT_FILE, claudeTurn("PowerShell 里 $& 和 $' 还有 $` 都是特殊变量，替换时要小心", ['Edit']), 'utf8');
-fs.rmSync(path.join(HOME, 'argv-prompt.txt'), { force: true });
-memo(['scribe']);
-fs.writeFileSync(path.join(HOME, 'scribes.json'), cfg29v4, 'utf8');
-const argvGot = (() => { try { return fs.readFileSync(path.join(HOME, 'argv-prompt.txt'), 'utf8'); } catch { return null; } })();
-const stdinGot = fs.readFileSync(path.join(HOME, 'last-scribe.txt'), 'utf8');
-ok('29v5 经命令行送的提示和原文一字不差（$& $\' $` 不被展开）', argvGot !== null && argvGot === stdinGot && argvGot.includes("$& 和 $' 还有 $`"),
-  `收到了命令行那份=${argvGot !== null}；和 stdin 那份相同=${argvGot === stdinGot}；`
-  + `原样保留=${!!argvGot && argvGot.includes("$& 和 $' 还有 $`")}`);
-
-// ---- 29v6. 命令行长度按 libuv 的真实规则算：正好 32767（含结尾 NUL）的送得出去，多一个字就在启动前拦下
-// 第十八轮复核：第十七轮按「每个参数都加引号」估，比实际多算几个字，32699 字送得出去的提示被拦下。
-// 长度公式照 libuv src/win/process.c 的 quote_cmd_arg 在这里另写一份（不用被测代码里那份），再让真实的 Windows 判：
-// 估少了，正好 32767 那次进程起不来（ENAMETOOLONG）；估多了，那次被预检拦下 —— 两种都会让这条变红。
-const qlen = (s) => {
-  if (s === '') return 2;
-  if (!/[ \t"]/.test(s)) return s.length;
-  if (!/["\\]/.test(s)) return s.length + 2;
-  let out = 2; let hit = true;
-  for (let k = s.length - 1; k >= 0; k--) {
-    out += 1;
-    if (hit && s[k] === '\\') out += 1;
-    else if (s[k] === '"') { hit = true; out += 1; } else hit = false;
-  }
-  return out;
+// ---- 29v7. 直接调 API 的那一家（deepseek / kimi 走 bin/llm-api.mjs）：提示从标准输入送到 API，密钥只走请求头；
+// API 报错算审核者的运行故障（连续两次就本轮不再叫它）。
+// 起一个本地假 API —— 必须是另一个进程：memo 是同步跑的子进程，同一个进程里的服务器回不了话。
+// 把 dsh 那一家（codex 候选的审核者）指向它，桩替换里去掉 deepseek，让它走真正的 llm-api.mjs。
+const FAKE = path.join(HOME, 'fake-api.mjs');
+fs.writeFileSync(FAKE, `
+import http from 'node:http';
+import fs from 'node:fs';
+const [, , portFile, logFile, modeFile] = process.argv;
+const srv = http.createServer((req, res) => {
+  let b = '';
+  req.on('data', (d) => { b += d; });
+  req.on('end', () => {
+    const mode = fs.readFileSync(modeFile, 'utf8').trim();
+    fs.appendFileSync(logFile, JSON.stringify({ url: req.url, auth: req.headers.authorization, body: JSON.parse(b || '{}') }) + '\\n');
+    if (mode === '502') { res.writeHead(502); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ choices: [{ message: { content: '先想想……\\n{"accept":true,"reason":"忠实于原文"}' }, finish_reason: 'stop' }] }));
+  });
+});
+srv.listen(0, '127.0.0.1', () => fs.writeFileSync(portFile, String(srv.address().port)));
+`, 'utf8');
+const FAKE_PORT = path.join(HOME, 'fake-api.port');
+const FAKE_LOG = path.join(HOME, 'fake-api.log');
+const FAKE_MODE = path.join(HOME, 'fake-api.mode');
+fs.writeFileSync(FAKE_MODE, 'ok', 'utf8');
+const fakeProc = spawn(process.execPath, [FAKE, FAKE_PORT, FAKE_LOG, FAKE_MODE], { stdio: 'ignore' });
+const nap29 = new Int32Array(new SharedArrayBuffer(4));
+for (let i = 0; i < 100 && !fs.existsSync(FAKE_PORT); i++) Atomics.wait(nap29, 0, 0, 100);
+const fakePort = readOr(FAKE_PORT, '').trim();
+const cfg29v7 = JSON.parse(goodCfg);
+cfg29v7.dsh = { model: 'stub-ds', format: 'dsh', transcripts: [path.join(HOME, 'no-dsh', '*.json')], runner: 'deepseek',
+  base: `http://127.0.0.1:${fakePort}` };
+fs.writeFileSync(cfgPath, JSON.stringify(cfg29v7, null, 2), 'utf8');
+const KEY29 = 'test-key-29v7-should-not-leak';
+const env29v7 = {
+  AGENTMEM_RUNNER_EXEC: JSON.stringify({ claude: ['node', STUB, 'claude'], codex: ['node', STUB, 'codex'] }),
+  DEEPSEEK_API_KEY: KEY29,
 };
-const lineLen = (argv) => argv.reduce((n, s) => n + qlen(s), 0) + argv.length;   // 参数间的空格 + 结尾的 NUL
-const cfg29v6 = JSON.parse(cfg29v4);
-// 再带两个固定参数，让每一种加引号的情形都出现在这条命令行里：带空格不带引号的（两头加引号）、空串（写成 ""）。
-// 只有提示一个参数时它总带 "，只走最复杂的那一支 —— 把「带空格」那一支少算两个字，这条照样绿（变异验证）。
-cfg29v6.codex.run = [...runOf('codex'), 'has space', '', '{prompt}'];
-fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify(cfg29v6, null, 2), 'utf8');
-fs.writeFileSync(MODE, 'reject', 'utf8');
-const probe29v6 = (k) => {
-  fs.rmSync(PEND, { recursive: true, force: true });
-  plantAs('v6', 'claude', { title: '命令行长度边界', text: 'a'.repeat(k) });
-  fs.rmSync(path.join(HOME, 'argv-prompt.txt'), { force: true });
-  resetCalls();
-  const r = runReview();
-  const got = readOr(path.join(HOME, 'argv-prompt.txt'), null);
-  return { r, called: whoCalled('codex'), len: got === null ? null : lineLen(cfg29v6.codex.run.map((x) => (x === '{prompt}' ? got : x))) };
-};
-const p0 = probe29v6(100);
-const k1 = p0.len === null ? 0 : 100 + (32767 - p0.len);
-const p1 = probe29v6(k1);
-const p2 = probe29v6(k1 + 1);
-fs.writeFileSync(path.join(HOME, 'scribes.json'), cfg29v4, 'utf8');
+const fakeReqs = () => readOr(FAKE_LOG, '').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+// (a) 正常：审核通过；请求里模型名、密钥头、提示正文都对
 fs.rmSync(PEND, { recursive: true, force: true });
-fs.writeFileSync(MODE, 'worthless', 'utf8');
-const v6ok = p0.called === 1 && p1.called === 1 && p1.len === 32767 && !/PROMPT_TOO_LONG|ENAMETOOLONG/.test(p1.r.stderr)
-  && p2.called === 0 && /PROMPT_TOO_LONG/.test(p2.r.stderr);
-ok('29v6 命令行正好 32767 字（含 NUL）送得出去，多一个字在启动前拦下', v6ok,
-  `基准 ${p0.len} 字；32767 那次：叫了 ${p1.called} 次、长度 ${p1.len}；多一字那次：叫了 ${p2.called} 次；`
-  + `stderr：${(p1.r.stderr + p2.r.stderr).replace(/\s+/g, ' ').slice(0, 160)}`);
+plantAs('v7a', 'codex', { title: '直接调 API 的审核者' });
+const r29v7a = runReview(env29v7);
+const reqA = fakeReqs();
+const a29v7 = jsons().length === 0 && reqA.length === 1 && reqA[0].url === '/chat/completions' && reqA[0].auth === `Bearer ${KEY29}`
+  && reqA[0].body.model === 'stub-ds' && String(reqA[0].body.messages?.[0]?.content).includes('【待审记忆】')
+  && String(reqA[0].body.messages?.[0]?.content).includes('直接调 API 的审核者') && /✓ \[codex→dsh\]/.test(r29v7a.stdout);
+// (b) API 返回 502：连续两次就熔断，报出 HTTP 502，第三条留着
+fs.rmSync(FAKE_LOG, { force: true });
+fs.writeFileSync(FAKE_MODE, '502', 'utf8');
+fs.rmSync(PEND, { recursive: true, force: true });
+for (const n of ['v7b1', 'v7b2', 'v7b3']) plantAs(n, 'codex');
+const r29v7b = runReview(env29v7);
+const b29v7 = fakeReqs().length === 2 && jsons().length === 3 && /HTTP 502/.test(r29v7b.stderr) && /审核者 dsh 本轮不可用，跳过 1 条/.test(r29v7b.stdout);
+const leaked = [r29v7a, r29v7b].some((r) => `${r.stdout}${r.stderr}`.includes(KEY29));
+fakeProc.kill();
+fs.writeFileSync(cfgPath, goodCfg, 'utf8');
+fs.rmSync(PEND, { recursive: true, force: true });
+ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
+  a29v7 && b29v7 && !leaked,
+  `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
+  + `(b) 502 两次后熔断=${b29v7}；输出里没有密钥=${!leaked}；stderr：${r29v7b.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
+
+// ---- 29w3. 审核前对着现在的库再查一次重复：同一批里讲同一件事的几条，第一条进库后，
+// 逐字相同的直接驳回（不叫模型），很像的要带上库里那条交给审核者对照
+// 2026-10-20 真实库：一轮里同一件事换着说法通过了 7 条 —— 候选里的 similar 是 scribe 那一刻查的，
+// 那时它们一条都还没进库。
+fs.writeFileSync(MODE, 'accept', 'utf8');
+fs.rmSync(PEND, { recursive: true, force: true });
+const T29W3 = '审核前查重：同一批里的同一件事';
+const X29W3 = '同一批候选里讲同一件事的，第一条进库之后，后面那条审核时要带上库里那条一起看。判据见 lib/scribe.mjs 的 cmdReview。';
+plantAs('w3a', 'claude', { title: T29W3, text: X29W3 });
+plantAs('w3b', 'claude', { title: T29W3, text: X29W3 });                                     // 和 w3a 逐字相同
+plantAs('w3c', 'claude', { title: `${T29W3}情`, text: X29W3.replace('同一件事的', '同一件事情的') });   // 只差一个字
+resetCalls();
+fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
+const r29w3 = runReview();
+const lastW3 = readOr(path.join(HOME, 'last-review.txt'), '');
+const dupRej = rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === T29W3).length;
+const w3ok = whoCalled('codex') === 2 && dupRej === 1 && lastW3.includes('【库里已有的一条很像的记忆】') && lastW3.includes(`标题：${T29W3}\n`);
+fs.rmSync(PEND, { recursive: true, force: true });
+ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回，只差一个字的带上库里那条交给审核者',
+  w3ok,
+  `叫了 codex ${whoCalled('codex')} 次（应为 2）；按逐字相同驳回 ${dupRej} 条（应为 1）；`
+  + `最后一条的审核提示里有库里那条=${lastW3.includes('【库里已有的一条很像的记忆】')}；${r29w3.stdout.trim().split('\n').pop()}`);
+
 
 // ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉
 // Codex 第十三轮复核（严重，旧缺陷）：引证核对删掉了所有空白和引号 —— 原文 VALUE="a b"、模型写 VALUE="ab" 照样通过，
@@ -1565,8 +1585,16 @@ const realQ = quoteCase('本机缓存目录为 C:/foo!目录!私密 不要动', 
 const LONG_FILL = '乙'.repeat(3500);
 const front = quoteCase(`前部：禁止用于生产环境。${LONG_FILL}尾部之前的一句话。`, ['前部：禁止用于生产环境']);
 const back = quoteCase(`前部的另一种写法。${LONG_FILL}尾部：允许用于测试环境。`, ['尾部：允许用于测试环境']);
+// 前部按顺序有 A…B，最后 3000 字里有一模一样的两块、但顺序反过来（B 在前）：只核对过尾部，A…B 在尾部找不到 → 不升级。
+// 第十九轮复核：上一版在整窗里定位、再逐块看文字在不在尾部出现过，两块都在 → 照样升级、担保了前部那处的顺序和间隔。
+// 两块周围是同样的填充字，所以带上下文的摘段文字在尾部逐字都找得到 —— 只有「定位的范围」能分出来。
+const ANC_A = '甲锚点内容第一号'; const ANC_B = '丁锚点内容第二号'; const PADQ = '乙'.repeat(300); const GAPQ = '乙'.repeat(500);
+// 引文放在离窗口末尾约 2950 字处：落在最后 3000 字的开头附近，往左扩到这一段的开头就停了
+const ANC_E = '戊锚点贴着尾段开头';
+const edge = quoteCase(`尾段开头的用例：${'己'.repeat(3000)}${ANC_E}${'己'.repeat(2660)}`, [ANC_E]);
+const order = quoteCase(`顺序反转的用例：${PADQ}${ANC_A}${GAPQ}${ANC_B}${PADQ}${'丙'.repeat(3000)}${PADQ}${ANC_B}${GAPQ}${ANC_A}${PADQ}`, [`${ANC_A}…${ANC_B}`]);
 fs.writeFileSync(MODE, 'reject', 'utf8');                // 驳回：不往 log 里写东西，免得影响后面的测试
-const made29q6 = !!realQ.cand && !!front.cand && !!back.cand && typeof realQ.cand.windowSha === 'string';
+const made29q6 = !!realQ.cand && !!front.cand && !!back.cand && !!order.cand && !!edge.cand && typeof realQ.cand.windowSha === 'string';
 // ① 已落盘的 v3：截坏的值、没有 …。源还在、窗口结尾和 excerpt 整段相等 → 按现在的规则重摘，看得到「私密」
 const pV3 = made29q6 ? reviewCand(legacy(realQ.cand, { quotes: ['用户：本机缓存目录为 C:/foo!目录!'] })) : '';
 const v3Ok = section(pV3).includes('C:/foo!目录!私密');
@@ -1578,12 +1606,18 @@ const pSha = made29q6 ? reviewCand(legacy(realQ.cand, { windowSha: 'f'.repeat(64
 const pFront = made29q6 ? reviewCand(legacy(front.cand, {})) : '';
 const pBack = made29q6 ? reviewCand(legacy(back.cand, {})) : '';
 const backOk = section(pBack).includes('尾部：允许用于测试环境');
+const pOrder = made29q6 ? reviewCand(legacy(order.cand, {})) : '';
+// ⑥ 前提：引文在尾段里的位置 < 200（往左扩一定扩到尾段开头）。不满足就是夹具没造对，整条判失败
+const edgeIdx = edge.cand ? String(edge.cand.excerpt).indexOf(ANC_E) : -1;
+const pEdge = made29q6 ? reviewCand(legacy(edge.cand, {})) : '';
+const edgeSec = section(pEdge).trim();
+const edgeOk = edgeIdx > 0 && edgeIdx < 200 && edgeSec.includes(ANC_E) && /^1\. …/.test(edgeSec);
 // ⑤ 窗口坐标越界（会话被截短）→ 不升级
 const pBad = made29q6 ? reviewCand(legacy(realQ.cand, { window: [realQ.cand.window[0] + 500, realQ.cand.window[0] + 501] })) : '';
 ok('29q6 旧版本候选：源还在、内容整段核对得上才按现在的规则重摘（含已落盘的 v3）；核对不了的标成未核对，提示里没有担保',
-  made29q6 && v3Ok && unverified(pShort) && unverified(pSha) && unverified(pFront) && backOk && unverified(pBad),
+  made29q6 && v3Ok && unverified(pShort) && unverified(pSha) && unverified(pFront) && backOk && unverified(pOrder) && edgeOk && unverified(pBad),
   `产出了真实候选=${made29q6}；v3 截坏的值重摘成完整的=${v3Ok}；两字 excerpt 没升级=${unverified(pShort)}；`
-  + `windowSha 对不上没升级=${unverified(pSha)}；长窗口前部的没升级=${unverified(pFront)}、尾部的升级了=${backOk}；`
+  + `windowSha 对不上没升级=${unverified(pSha)}；长窗口前部的没升级=${unverified(pFront)}、尾部的升级了=${backOk}、尾部顺序反了的没升级=${unverified(pOrder)}、贴着尾段开头的摘段标了 …=${edgeOk}（位置 ${edgeIdx}）；`
   + `坐标越界没升级=${unverified(pBad)}`);
 fs.rmSync(PEND, { recursive: true, force: true });
 fs.writeFileSync(MODE, 'accept', 'utf8');
@@ -1749,8 +1783,8 @@ const HOME_D = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-dsh-'));
 const DSH_D = path.join(HOME_D, 'dsh');
 fs.mkdirSync(DSH_D, { recursive: true });
 fs.writeFileSync(path.join(HOME_D, 'scribes.json'), JSON.stringify({
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(HOME_D, 'none', '*.jsonl')], run: runOf('claude') },
-  dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(DSH_D, '*.json')], run: ['node', STUB, 'dsh'] },
+  claude: cfgOf('claude', [path.join(HOME_D, 'none', '*.jsonl')]),
+  dsh: cfgOf('dsh', [path.join(DSH_D, '*.json')]),
 }, null, 2), 'utf8');
 const dshEnv = { ...autoEnv, AGENTMEM_HOME: HOME_D };
 const dshScribe = (extra = [], env = {}) => spawnSync(process.execPath, [CLI, 'scribe', ...extra],
@@ -1856,8 +1890,8 @@ const HOME_Y = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-inity-'));
 fs.mkdirSync(path.join(HOME_Y, 'ct'), { recursive: true });
 fs.mkdirSync(path.join(HOME_Y, 'dsh'), { recursive: true });
 fs.writeFileSync(path.join(HOME_Y, 'scribes.json'), JSON.stringify({
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(HOME_Y, 'ct', '*.jsonl')], run: runOf('claude') },
-  dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(HOME_Y, 'dsh', '*.json')], run: ['node', STUB, 'dsh'] },
+  claude: cfgOf('claude', [path.join(HOME_Y, 'ct', '*.jsonl')]),
+  dsh: cfgOf('dsh', [path.join(HOME_Y, 'dsh', '*.json')]),
 }, null, 2), 'utf8');
 fs.writeFileSync(path.join(HOME_Y, 'ct', 'a.jsonl'), claudeTurn('init 读失败', ['Edit']), 'utf8');
 const DY = path.join(HOME_Y, 'dsh', 'session-y.json');

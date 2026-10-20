@@ -72,10 +72,11 @@ while (!fs.existsSync(${JSON.stringify(RELEASE)}) && Date.now() - t < 120000) At
 fs.appendFileSync(${JSON.stringify(STUB_LOG)}, fs.existsSync(${JSON.stringify(RELEASE)}) ? 'end\\n' : 'gate-timeout\\n');
 process.stdout.write(JSON.stringify({ worth: false, type: '', title: '', text: '', quotes: [] }) + '\\n');
 `, 'utf8');
+// 配置只写 runner，命令由 agentmem 生成；AGENTMEM_RUNNER_EXEC 把可执行文件换成桩（参数照样生成，桩不认）。
+// 设在本进程的环境里：经 WMI 交给 worker 的环境就是 hook 的环境，worker 继承得到。
+process.env.AGENTMEM_RUNNER_EXEC = JSON.stringify({ claude: ['node', STUB] });
 fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
-  // 「不落盘」「不许用工具」的参数桩都不认，但 scribe 会拒绝跑缺了它们的配置（和真实配置同构）
-  claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')],
-    run: ['node', STUB, '--no-session-persistence', '--tools', '', '--strict-mcp-config', '--permission-mode', 'dontAsk'] },
+  claude: { model: 'stub', format: 'claude', transcripts: [path.join(CT, '*.jsonl')], runner: 'claude' },
 }, null, 2), 'utf8');
 fs.writeFileSync(path.join(HOME, 'scribemark.json'), '{}', 'utf8');   // 有水位表，auto 才肯跑
 const filler = '我先复现了一下，然后逐个排查了调用链上的几个位置，确认问题不在参数解析那一层。'.repeat(8);

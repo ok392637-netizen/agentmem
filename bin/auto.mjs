@@ -179,6 +179,16 @@ const STEP_TIMEOUT_MS = 30 * 60 * 1000;
 // 开头一行带上触发方和起法：10-09 那批「只有开头一行」的记录，事后只能靠时间去对是谁触发的。
 const VIA = argOf('--via') || '?';
 log(`\n===== ${stamp()} =====  ${AGENT.slice(0, 40)} 触发，经 ${VIA} 起`);
+// 网络相关的环境：只记代理地址（去掉用户名密码）和「有没有」，不记任何密钥。
+// 2026-10-20：hook 拉起的 worker 里 dsh 一直连不上（10-10 起每轮都 502 / Connection error），
+// 同样的命令从终端起就正常 —— 差别只能在 hook 交过来的环境里，没有这一行就看不到。
+const NET_VARS = ['HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY', 'NODE_USE_ENV_PROXY', 'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'HOME'];
+log(`[环境] ${NET_VARS.map((k) => {
+  const v = process.env[k];
+  if (v === undefined) return `${k}=无`;
+  return /PROXY$/.test(k) && k !== 'NO_PROXY' ? `${k}=${v.replace(/\/\/[^@/]*@/, '//')}` : `${k}=有`;
+}).join(' ')} DEEPSEEK_API_KEY=${process.env.DEEPSEEK_API_KEY ? '有' : '无'}`);
 for (const step of ['scribe', 'review']) {
   const t0 = Date.now();
   try {

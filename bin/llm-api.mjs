@@ -1,0 +1,65 @@
+#!/usr/bin/env node
+// scribe / review 直接调模型 API 用的最小客户端（OpenAI 兼容的 /chat/completions）。
+//
+//   node llm-api.mjs --base <URL> --key-env <环境变量名> --model <模型>   提示从标准输入读，回答打到标准输出
+//
+// 为什么不用 dsh / kimi 这些命令行工具：它们都是带工具的 agent（shell、改文件、MCP），
+// 送进来的会话片段是不可信输入 —— 2026-10-12 scribe 叫的 claude -p 就对着片段里的一份复核报告改了代码。
+// 直接调 API 没有任何工具，从构造上就做不了这件事，不用再去一个个关开关。
+// 也不经命令行传提示：命令行有长度上限，dsh 那条路为此带出了一整套长度估算（第十七到十九轮复核）。
+//
+// 失败一律非零退出、原因写 stderr：HTTP 状态码 + 响应开头，调用方（runModel）据此判运行故障。
+// 密钥只从 --key-env 指定的环境变量读，不接受命令行传入（命令行同一用户的进程都看得到）。
+import process from 'node:process';
+
+const argOf = (name) => {
+  const i = process.argv.indexOf(name);
+  return i > 0 ? process.argv[i + 1] : undefined;
+};
+
+// 不用 process.exit：fetch 的连接还没关时直接退出，Windows 上 libuv 会断言失败
+// （实测退出码 127、多一行 Assertion failed）。抛出去，最外层设退出码、让事件循环自己收尾。
+class Fail extends Error {}
+const fail = (msg) => { throw new Fail(msg); };
+
+async function main() {
+  const base = argOf('--base');
+  const keyEnv = argOf('--key-env');
+  const model = argOf('--model');
+  if (!base || !keyEnv || !model) fail('用法：--base <URL> --key-env <环境变量名> --model <模型>');
+  const key = process.env[keyEnv];
+  if (!key) fail(`环境变量 ${keyEnv} 没有设`);
+
+  let prompt = '';
+  process.stdin.setEncoding('utf8');
+  for await (const chunk of process.stdin) prompt += chunk;
+  if (!prompt.trim()) fail('标准输入里没有提示');
+
+  let res;
+  try {
+    res = await fetch(`${base.replace(/\/+$/, '')}/chat/completions`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      // 推理模型（kimi-k2.x、deepseek 的推理档）会先花一部分额度在推理上，上限给足，不然正文被截掉
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], max_tokens: 8192, stream: false }),
+    });
+  } catch (e) {
+    fail(`连不上 ${base}（${e.cause?.code || e.code || e.message}）`);
+  }
+  const body = await res.text();
+  if (!res.ok) fail(`HTTP ${res.status}：${body.replace(/\s+/g, ' ').slice(0, 200)}`);
+  let j;
+  try { j = JSON.parse(body); } catch { fail(`返回的不是 JSON：${body.slice(0, 200)}`); }
+  const choice = j.choices && j.choices[0];
+  const content = choice && choice.message && choice.message.content;
+  // 没有正文就是失败（不能当成「模型说了空话」交回去 —— 那会被当成判不出、悄悄留着，看不出是被截断了）
+  if (typeof content !== 'string' || !content.trim()) fail(`没有回答正文（finish_reason=${choice && choice.finish_reason}）`);
+  process.stdout.write(content);
+}
+
+try {
+  await main();
+} catch (e) {
+  process.stderr.write(`llm-api: ${e instanceof Fail ? e.message : (e && e.stack) || e}\n`);
+  process.exitCode = 1;
+}
