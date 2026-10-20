@@ -108,6 +108,13 @@ if (mode === 'gate') {
 const rejectNow = mode === 'reject' || (mode === 'reject-once' && isReview && (() => {
   try { fs.writeFileSync(${JSON.stringify(HOME)} + '/rejected-once', '', { flag: 'wx' }); return true; } catch { return false; }
 })());
+// during.json：审核这一条的时候，别的进程正好 add / forget 了一条（memo add / forget 不拿 writer 锁，这是真实会发生的并发）
+if (isReview && fs.existsSync(${JSON.stringify(path.join(HOME, 'during.json'))})) {
+  const d = JSON.parse(fs.readFileSync(${JSON.stringify(path.join(HOME, 'during.json'))}, 'utf8'));
+  fs.rmSync(${JSON.stringify(path.join(HOME, 'during.json'))});
+  const { execFileSync } = await import('node:child_process');
+  execFileSync(process.execPath, [${JSON.stringify(CLI)}, ...(d.op === 'add' ? ['add', '--title', d.title, '--text', d.text] : ['forget', d.id])], { stdio: 'ignore' });
+}
 if (isReview) {
   const verdict = rejectNow
     ? { accept: false, reason: '只是流水账，没有可复用的判据' }
@@ -1414,6 +1421,12 @@ const srv = http.createServer((req, res) => {
     fs.appendFileSync(logFile, JSON.stringify({ url: req.url, auth: req.headers.authorization, body: JSON.parse(b || '{}') }) + '\\n');
     if (mode === '502') { res.writeHead(502); res.end(); return; }
     if (mode === '401echo') { res.writeHead(401); res.end('invalid key: ' + req.headers.authorization); return; }
+    const k = String(req.headers.authorization || '').replace(/^Bearer /, '');
+    if (mode === '401raw') { res.writeHead(401); res.end('invalid api key ' + k + ' for this account'); return; }
+    if (mode === '401other') { res.writeHead(401); res.end('upstream rejected Bearer upstreamtoken0987654321 for you'); return; }
+    if (mode === '401pct') { res.writeHead(401); res.end('bad key=' + [...Buffer.from(k)].map((b) => '%' + b.toString(16).padStart(2, '0')).join('')); return; }
+    if (mode === '401uesc') { res.writeHead(401); res.end('{"error":"bad key ' + [...k].map((c) => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '"}'); return; }
+    if (mode === '401prefix') { res.writeHead(401); res.end('x'.repeat(190) + k); return; }
     if (mode === 'truncated') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content: '{"accept":true,"reason":"忠实' }, finish_reason: 'length' }] }));
@@ -1465,6 +1478,27 @@ plantAs('v7c', 'codex');
 const r29v7c = runReview(env29v7);
 const c29v7 = /HTTP 401/.test(r29v7c.stderr) && /REDACTED/.test(r29v7c.stderr);
 const bodyLeak = fakeReqs().some((r) => JSON.stringify(r.body).includes(KEY29));
+// (c2) 每一种回显各测一次 —— 第二十一轮复核：原来一个用例里「当前密钥」和「Bearer」两道防线互相顶替，
+//      删掉任一道照样绿；URL 编码、\u 转义、先截断后抹（截掉一半的密钥认不出来）都会漏
+const pct29 = [...Buffer.from(KEY29)].map((b) => '%' + b.toString(16).padStart(2, '0')).join('');
+const uesc29 = [...KEY29].map((c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+const forms29 = {
+  '401raw': [KEY29], '401other': ['upstreamtoken0987654321'], '401pct': [pct29, KEY29], '401uesc': [uesc29, KEY29], '401prefix': [KEY29.slice(0, 8)],
+};
+const c2fail = [];
+for (const [mode, bad] of Object.entries(forms29)) {
+  fs.writeFileSync(FAKE_MODE, mode, 'utf8');
+  fs.rmSync(PEND, { recursive: true, force: true });
+  plantAs(`v7${mode}`, 'codex');
+  const rr = runReview(env29v7);
+  // 再直接调一次 llm-api 看它自己的 stderr：review 打印失败原因时只取首行 120 字，截断点之后漏出来的半截密钥在那里看不见
+  // （第二十二轮变异：「先截后抹」只看 review 的输出时没被抓到）
+  const direct = spawnSync(process.execPath, [path.join(REPO, 'bin', 'llm-api.mjs'), '--base', `http://127.0.0.1:${fakePort}`, '--key-env', 'DEEPSEEK_API_KEY', '--model', 'x'],
+    { input: '你好', env: { ...process.env, DEEPSEEK_API_KEY: KEY29 }, encoding: 'utf8' });
+  const out = `${rr.stdout}${rr.stderr}${direct.stdout}${direct.stderr}`;
+  if (!/HTTP 401/.test(rr.stderr) || bad.some((b) => out.includes(b))) c2fail.push(`${mode}：${rr.stderr.replace(/\s+/g, ' ').slice(0, 100)}`);
+}
+const c2v7 = c2fail.length === 0;
 // (d) 回答到上限被截断（finish_reason=length）：按运行失败算，半截的判词不能当结论
 fs.writeFileSync(FAKE_MODE, 'truncated', 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
@@ -1488,9 +1522,9 @@ fakeProc.kill();
 fs.writeFileSync(cfgPath, goodCfg, 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
 ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
-  a29v7 && b29v7 && c29v7 && d29v7 && e29v7 && !leaked,
+  a29v7 && b29v7 && c29v7 && c2v7 && d29v7 && e29v7 && !leaked,
   `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
-  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(d) 回答被截断按失败算=${d29v7}；`
+  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 五种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(d) 回答被截断按失败算=${d29v7}；`
   + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；输出和请求体里都没有密钥=${!leaked}；`
   + `stderr(c)：${r29v7c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 
@@ -1527,11 +1561,40 @@ const r29w3c = runReview({ AGENTMEM_FAULT: 'dup-rm-fail' });
 const w3c1 = whoCalled('codex') === 0 && jsons().length === 1 && /已按逐字相同驳回，但删候选失败/.test(r29w3c.stderr) && idCount(idW3e) === 0;
 const r29w3d = runReview();
 const w3c2 = jsons().length === 0 && idCount(idW3e) === 0 && /清理/.test(r29w3d.stdout);
-ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回（嵌入模型挂了也照样），只差一个字的带上库里那条交给审核者；驳回落盘后不再接着审',
-  w3ok && w3b && w3c1 && w3c2,
+// (d) 审第一条的时候别的进程 add 了和第二条逐字相同的记忆：第二条要按重复驳回、不叫模型
+//     （第二十一轮复核：一轮只读一次逐字快照，外部 add 进来的同文照样审过、进库两条）
+const TG = '并发查重：审核途中别人记了同一条';
+const XG = '审核到一半，另一个进程 memo add 了逐字相同的一条；后面那条候选要按重复驳回，判据见 cmdReview 的逐字键重读。';
+plantAs('w3f', 'claude', { title: `${TG}（先审的那条）`, text: `${XG}（先审的那条，内容不同）` });
+plantAs('w3g', 'claude', { title: TG, text: XG });
+fs.writeFileSync(path.join(HOME, 'during.json'), JSON.stringify({ op: 'add', title: TG, text: XG }));
+resetCalls();
+runReview();
+const w3d = whoCalled('codex') === 1 && rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === TG).length === 1;
+// (e) 审第一条的时候别的进程 forget 了库里那条：第二条（和被忘掉的那条逐字相同）不能再按重复驳回，要照常审
+const TG2 = '并发查重：审核途中别人忘掉了那一条';
+const XG2 = '审核到一半，另一个进程 memo forget 了库里逐字相同的那条；后面那条候选不能再按旧的逐字键驳回，判据见 cmdReview。';
+const outM = execFileSync(process.execPath, [CLI, 'add', '--title', TG2, '--text', XG2], { env: autoEnv, encoding: 'utf8' });
+const idM = (outM.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+plantAs('w3h', 'claude', { title: `${TG2}（先审的那条）`, text: `${XG2}（先审的那条，内容不同）` });
+plantAs('w3i', 'claude', { title: TG2, text: XG2 });
+fs.writeFileSync(path.join(HOME, 'during.json'), JSON.stringify({ op: 'forget', id: idM }));
+resetCalls();
+runReview();
+const w3e = !!idM && whoCalled('codex') === 2 && rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === TG2).length === 0 && jsons().length === 0;
+// (f) 逐字键不能用分隔符拼：库里是 title「A」text「B\0C」，候选是 title「A\0B」text「C」—— 不是同一条，不许按重复驳回
+//     （第二十一轮复核：原来用 \u0000 拼，两者撞成同一个键）。argv 里放不进 NUL，直接往 log 里写那一条
+fs.appendFileSync(path.join(HOME, 'log', 'claude.jsonl'), `${JSON.stringify({ id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 'claude',
+  cwd: '', type: 'note', title: 'NUL碰撞A', text: 'B\u0000C 判据见 exactKey', tags: [] })}\n`);
+plantAs('w3j', 'claude', { title: 'NUL碰撞A\u0000B', text: 'C 判据见 exactKey' });
+resetCalls();
+runReview();
+const w3f = rejEntries().filter((r) => r.rejectedBy === 'script:dup' && String(r.title).startsWith('NUL碰撞A')).length === 0 && whoCalled('codex') === 1;
+ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回（嵌入模型挂了也照样），只差一个字的带上库里那条交给审核者；驳回落盘后不再接着审；审核途中别人 add / forget 也认得',
+  w3ok && w3b && w3c1 && w3c2 && w3d && w3e && w3f,
   `叫了 codex ${nW3} 次（应为 2）；按逐字相同驳回 ${dupRej} 条（应为 1）；`
   + `最后一条的审核提示里有库里那条=${lastW3.includes('【库里已有的一条很像的记忆】')}；${r29w3.stdout.trim().split('\n').pop()}；`
-  + `(b) 嵌入挂了照样挡住=${w3b}；(c) 删候选失败时没接着审=${w3c1}、下一轮清理=${w3c2}`);
+  + `(b) 嵌入挂了照样挡住=${w3b}；(c) 删候选失败时没接着审=${w3c1}、下一轮清理=${w3c2}；(d) 途中别人 add 了同文=${w3d}；(e) 途中别人 forget 了=${w3e}；(f) NUL 拼接不撞键=${w3f}`);
 
 
 // ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉

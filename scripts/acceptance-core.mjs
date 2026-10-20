@@ -1,5 +1,5 @@
 // SPEC.md §7 六条验收，全部走真实 CLI 子进程，用临时 AGENTMEM_HOME。
-import { execFileSync, execFile } from 'node:child_process';
+import { execFileSync, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -228,6 +228,60 @@ const inMem14 = q14.m;
 ok('14 建索引时算向量失败，下一次补上向量，全文索引里也不重复',
   /注入的嵌入失败/.test(err14) && inVec14 && inMem14 === 1,
   `第一次注入的失败生效=${/注入的嵌入失败/.test(err14)}；下一次之后在向量表里=${inVec14}；全文索引里 ${inMem14} 条（应为 1）`);
+
+// ---- 15. 两个进程同时建索引：旧快照不能把别人已经处理掉的墓碑「复活」，全文索引里也不能有重复 id
+// 第二十一轮复核用真实双连接复现：A 读了水位和日志、停在算向量；B 处理了 forget 墓碑、推进了水位；
+// A 接着提交旧快照，被忘记的记录又回到索引里，而且之后的普通同步不会再修正它。
+const out15 = cli('alpha', ['add', '--title', '并发建索引时不能被复活的记录', '--text', '墓碑处理完之后旧快照不许再写回']);
+const id15 = (out15.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+const gate15 = path.join(HOME, 'gate15');
+const a15 = spawn(process.execPath, [CLI, 'recall', '触发建索引甲'], {
+  env: { ...env('alpha'), AGENTMEM_FAULT: `embed-wait:${gate15}` }, cwd: REPO, stdio: 'ignore',
+});
+const a15done = new Promise((r) => a15.on('exit', r));   // 起的同时就挂上：A 万一没停住、先退出了，也不会永远等下去
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+for (let i = 0; i < 600 && !fs.existsSync(`${gate15}.entered`); i++) await sleep(100);
+const entered15 = fs.existsSync(`${gate15}.entered`);
+cli('beta', ['forget', id15, '--reason', '并发测试']);
+cli('beta', ['recall', '触发建索引乙']);
+fs.writeFileSync(gate15, '');
+await a15done;
+cli('alpha', ['recall', '触发建索引丙']);
+const q15 = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "const m = db.prepare('SELECT count(*) AS n FROM mem WHERE id=?').get(process.argv[2]).n;",
+  "const v = db.prepare('SELECT count(*) AS n FROM vec WHERE id=?').get(process.argv[2]).n;",
+  "const dup = db.prepare('SELECT count(*) AS n FROM (SELECT id FROM mem GROUP BY id HAVING count(*) > 1)').get().n;",
+  'db.close(); console.log(JSON.stringify({ m, v, dup }));',
+].join('\n'), path.join(HOME, 'index.sqlite'), id15], { cwd: REPO, encoding: 'utf8' }));
+ok('15 两个进程同时建索引：被 forget 的不会被旧快照写回，全文索引没有重复 id',
+  entered15 && q15.m === 0 && q15.v === 0 && q15.dup === 0,
+  `A 停在算向量=${entered15}；被忘记的那条：全文 ${q15.m} 条、向量 ${q15.v} 条（都应为 0）；重复 id ${q15.dup} 个（应为 0）`);
+
+// ---- 16. 提交到一半失败（写了全文索引、向量还没写）：整批回滚，水位不动；下一次只提交一遍
+// 第二十一轮复核：只注入「算向量失败」测不到事务本身 —— 把整个事务去掉，第 14 条照样通过。
+const out16 = cli('alpha', ['add', '--title', '提交中途失败要整批回滚的记录', '--text', '全文索引写了一半就失败，不能留下半截']);
+const id16 = (out16.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+let err16 = '';
+try {
+  execFileSync(process.execPath, [CLI, 'recall', '触发建索引丁'], {
+    env: { ...env('alpha'), AGENTMEM_FAULT: 'index-commit-fail' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+} catch (e) { err16 = String(e.stderr || e.message); }
+const peek = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "const m = db.prepare('SELECT count(*) AS n FROM mem WHERE id=?').get(process.argv[2]).n;",
+  "const v = db.prepare('SELECT count(*) AS n FROM vec WHERE id=?').get(process.argv[2]).n;",
+  'db.close(); console.log(JSON.stringify({ m, v }));',
+].join('\n'), path.join(HOME, 'index.sqlite'), id16], { cwd: REPO, encoding: 'utf8' }));
+const mid16 = peek();
+cli('alpha', ['recall', '触发建索引戊']);
+const end16 = peek();
+ok('16 提交到一半失败：整批回滚（全文、向量都没有），下一次恰好提交一遍',
+  /注入的提交中途失败/.test(err16) && mid16.m === 0 && mid16.v === 0 && end16.m === 1 && end16.v === 1,
+  `失败生效=${/注入的提交中途失败/.test(err16)}；失败后 全文 ${mid16.m} / 向量 ${mid16.v}（应为 0/0）；下一次之后 ${end16.m} / ${end16.v}（应为 1/1）`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });

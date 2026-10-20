@@ -156,7 +156,7 @@ const SECRETS = [
 const leaks = SECRETS.filter((s) => redact(s).includes('SECRET'));
 ok('R1 各类密钥格式都被抹掉', leaks.length === 0,
   `${SECRETS.length} 条样本，没抹干净 ${leaks.length} 条${leaks.length ? `：${leaks.map((s) => JSON.stringify(redact(s)).slice(0, 80)).join(' | ')}` : ''}`);
-const PLAIN = ['author: Alice Zhang', 'passthrough: true', 'the token budget is large', 'password reset flow is broken', 'tokenizer: bpe', 'C:\\Users\\a\\secret-notes\\readme.md 打不开'];
+const PLAIN = ['author: Alice Zhang', 'passthrough: true', 'SMTP_PASS=**** / PORT=25（别处已经打过码）', 'the token budget is large', 'password reset flow is broken', 'tokenizer: bpe', 'C:\\Users\\a\\secret-notes\\readme.md 打不开'];
 const hurt = PLAIN.filter((s) => redact(s) !== s);
 ok('R2 普通文本不被误伤（作者名、passthrough、句子里的 token / password、路径）', hurt.length === 0,
   `${PLAIN.length} 条，被改动 ${hurt.length} 条${hurt.length ? `：${hurt.map((s) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);

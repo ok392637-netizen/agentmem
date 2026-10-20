@@ -131,6 +131,8 @@ const CREATE_VEC_SQL = 'CREATE TABLE IF NOT EXISTS vec(id TEXT PRIMARY KEY, v BL
 
 function openIndex() {
   const db = new Database(INDEX_PATH);
+  // 别的进程正在提交时等一会儿，不要一碰锁就报 database is locked（第二十一轮复核实测并发 recall 直接失败）
+  db.prepare('PRAGMA busy_timeout = 5000').run();
   db.prepare(CREATE_INDEX_SQL).run();
   db.prepare(CREATE_MARK_SQL).run();
   db.prepare(CREATE_VEC_SQL).run();
@@ -159,6 +161,14 @@ async function embedder() {
 async function embedMany(texts, prefix) {
   // 验收用：模拟嵌入模型挂了（下载不到、加载失败）。review 的逐字查重必须不靠它（第二十轮复核）
   if (process.env.AGENTMEM_FAULT === 'embed-fail') throw Object.assign(new Error('注入的嵌入失败'), { code: 'EMBED_FAIL' });
+  // 验收用屏障：停在「已经读了水位和日志、还没提交」这一步，等测试放行 —— 复现两个进程同时建索引的交错（第二十一轮复核）
+  const fault = process.env.AGENTMEM_FAULT || '';
+  if (fault.startsWith('embed-wait:')) {
+    const gate = fault.slice('embed-wait:'.length);
+    fs.writeFileSync(`${gate}.entered`, '');
+    const nap = new Int32Array(new SharedArrayBuffer(4));
+    for (let i = 0; i < 1200 && !fs.existsSync(gate); i++) Atomics.wait(nap, 0, 0, 50);
+  }
   const pipe = await embedder();
   const out = [];
   for (const t of texts) {
@@ -322,9 +332,25 @@ function cosine(a, b) {
 // 在 add 里写等于把「写冲突」从 JSONL 请回到索引上 —— 实测 100 个并发 add
 // 会互相撞锁，600 秒没跑完。add 现在只做纯文件追加（无锁、无 SQLite），
 // 补索引推迟到 recall，反正只有检索才需要它。
-async function syncIndex(db, { quiet = true } = {}) {
+//
+// 并发：recall / review / reindex 可能在几个进程里同时同步（add 不拿锁，review 的 writer 锁不管 recall）。
+// 第二十一轮复核用真实双连接复现：A 读了水位和日志、停在算向量；B 处理了一条 forget 墓碑、推进了水位；
+// A 再提交旧快照 —— 被忘记的记录回到索引里，之后的普通同步也不会再修正它。
+// 所以提交时**先在写锁里核对水位表还是读的那一刻的样子**，变了就整批作废、从头再来（最多 3 次）；
+// 三次都被别人抢先就这一次不提交（检索用稍旧的索引，比写回旧快照好）。全文表按 id 幂等，重复提交也不会多一行。
+const STALE = Symbol('stale');
+async function syncIndex(db, opts = {}) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const n = await syncOnce(db, opts);
+    if (n !== STALE) return n;
+  }
+  return 0;
+}
+const markSnapshot = (db) => JSON.stringify(db.prepare('SELECT file, lines FROM srcmark ORDER BY file').all().map((x) => [x.file, x.lines]));
+async function syncOnce(db, { quiet = true } = {}) {
   let files;
   try { files = fs.readdirSync(LOG_DIR); } catch { return 0; }
+  const snap = markSnapshot(db);
   const getMark = db.prepare('SELECT lines FROM srcmark WHERE file=?');
   const setMark = db.prepare('INSERT INTO srcmark(file,lines) VALUES (?,?) '
     + 'ON CONFLICT(file) DO UPDATE SET lines=excluded.lines');
@@ -367,16 +393,23 @@ async function syncIndex(db, { quiet = true } = {}) {
     : [];
   const delMem = db.prepare('DELETE FROM mem WHERE id=?');
   const delVec = db.prepare('DELETE FROM vec WHERE id=?');
-  db.transaction(() => {
+  // immediate：一开始就拿写锁，核对和写入之间别人插不进来
+  const commit = db.transaction(() => {
+    if (markSnapshot(db) !== snap) return STALE;   // 读完之后有人同步过：这批是旧快照，作废
     for (const g of graves) { delMem.run(g); delVec.run(g); }
-    live.forEach((r, i) => { indexOne(db, r); putVec.run(r.id, vecToBlob(vectors[i])); });
+    live.forEach((r, i) => {
+      indexOne(db, r);
+      if (i === 0 && process.env.AGENTMEM_FAULT === 'index-commit-fail') throw Object.assign(new Error('注入的提交中途失败'), { code: 'INDEX_FAIL' });
+      putVec.run(r.id, vecToBlob(vectors[i]));
+    });
     for (const [f, n] of marks) setMark.run(f, n);
-  })();
-
-  return live.length;
+    return live.length;
+  });
+  return commit.immediate();
 }
 
 function indexOne(db, rec) {
+  db.prepare('DELETE FROM mem WHERE id=?').run(rec.id);   // FTS 表没有主键：先删再插，同一条提交两次也只有一行
   db.prepare('INSERT INTO mem(id,agent,ts,cwd,type,tags,title,text) VALUES (?,?,?,?,?,?,?,?)')
     .run(rec.id, rec.agent, rec.ts, rec.cwd || '', rec.type || '',
       (rec.tags || []).join(' '), rec.title || '', rec.text || '');
