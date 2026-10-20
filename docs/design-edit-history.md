@@ -1,89 +1,117 @@
-# 设计：代码修改历史（edit history）
+# 设计：代码修改历史（edit history）v2
 
-状态：草案，待复核（2026-10-20）。借鉴腾讯 Hy Memory 2.0 的「代码版本演进链」：
-摘要（记忆）刻意不贴代码，所以被撤掉的那一版代码不会出现在记忆里，事后也读不回来 —— 那一版往往不在工作区、不在 HEAD。
+状态：第二稿，待复核（2026-10-20），还没有实现。第一稿经 Codex 设计复核判「改完再实现」，本稿逐条回应（见文末对照表）。
 
-## 要解决什么
+## 目标与范围（用户 2026-10-20 选了方案 A）
 
-- agent 改了又撤的、还没提交的中间版本，git 里没有；「为什么改」（是哪句用户请求引起的）git 里也没有。
-- Claude Code 自带的文件快照只管 Claude 自己，不能跨 agent 查；本机有四个 agent 在改同一批仓库。
-- 目标查询：「`lib/scribe.mjs` 被谁、为什么、改过几次，每次改了什么」。
+**做的是「来源查询」，不是「版本保留」**：跨 agent 回答「这个文件被谁、什么时候、在哪条请求的上下文里、用什么工具改过，工具报告成功还是失败」。
 
-用户的决定（2026-10-20）：记录**所有现在的 agent**（claude / codex / dsh / kimi）的修改历史。
+- 只存**索引**：谁、何时、哪个文件、什么操作、成功与否、关联的请求（短摘要）、指向原会话记录的位置、内容的哈希。
+- **改动内容不复制**：要看改了什么时，按位置回原会话记录取出来，并用存下的哈希核对原记录没被改过；原记录不在了或对不上，如实说「内容已不可得」。
+  代价（用户已接受）：原会话记录被删以后（换机器、手动清理、Claude 一年后自动清理），只剩索引。
+- 第一稿说「找回被撤掉的版本」与「Edit 只存替换片段、Write 没有覆盖前全文」矛盾 —— 本稿不承诺保留任何版本的全文。
+- 记录的是**各家会话记录里的工具调用和工具报告的结果**，不是「真实发生的修改」：工具报告成功不等于文件现在还是那样，请求只是「关联的上下文」，不证明因果。显示措辞照此。
 
-## 不做什么
+覆盖：claude / codex / dsh / kimi 的**专用改文件工具**。不覆盖：shell 命令改的文件（`sed -i`、`Set-Content`、codex 的 `exec_command` 等）—— 已知边界。
 
-- **不调模型**：改动是会话记录里的原始数据，直接提取。零成本、不会编造、不需要审核。
-- **不进记忆库、不参与 recall**：修改历史量大（实测 claude 一家 30 天 1569 次写文件），混进记忆会淹没召回。单独一个命令查。
-- **不记 shell 改的文件**：`sed -i`、`Set-Content`、`codex exec_command` 改的文件在会话记录里只是一行命令，内容和结果都不可靠 —— 已知边界，见最后。
-- 不做「装饰到召回结果上」（Hy 把修改链挂在每条事实下面）：等「会话事实」那一层做完再看要不要接。
+## 各家怎么提取（以复核实测为准）
 
-## 数据从哪来（2026-10-20 实测各家格式）
+| | 发现会话 | 改文件的调用 | 成功与否 | 关联的请求 | 路径 |
+|---|---|---|---|---|---|
+| claude | `~/.claude/projects/` 下**递归**找 `*.jsonl`（含将来可能的子 agent 目录） | `tool_use`：`Edit` / `Write`；`NotebookEdit`（字段 `notebook_path / new_source / cell_id / edit_mode`）；`MultiEdit` 本机未见，按未知工具处理 | 用 `tool_use.id` ↔ `tool_result.tool_use_id` 配对，`is_error=true` 为失败；没配上的标 pending | 往前找**人写的文字**：`type=user` 且内容是文本（不是 `tool_result`）；区分人类请求 / 子任务指令 / 恢复摘要 | 绝对路径；记录行有 `cwd` |
+| codex | `~/.codex/sessions/` 递归 + `archived_sessions/` | ① `custom_tool_call name=apply_patch`，`input` 是补丁文本；② `custom_tool_call name=exec`，`input` 是 JavaScript，**静态**找 `tools.apply_patch(<字符串字面量>)`（不执行代码；不是字面量的记 `op=unknown`，只留位置）。一个 exec 里可以有多次嵌套 apply_patch，一个补丁可以改多个文件（Update / Add / Delete / Move to） | 直接 apply_patch 的结果按输出判断；exec 里嵌套的结果混在一起、判不了，标 `unknown` | 前面最近的用户消息；子会话（`source.subagent`）的输入是委派任务，标 task | 绝对 / 相对都有；cwd 取**当时**的 `session_meta.payload.cwd` / `turn_context.payload.cwd`；子会话里复制来的父 `session_meta` 不能覆盖当前会话身份 |
+| dsh | `~/.dsh/sessions/` 下**递归**找 `session.v3.jsonl.zstd`（39 个子会话目录是裸 UUID，第一稿的 `*/session-*` 会漏）；会话头 cwd 是 `~/.agentmem/dsh-sandbox` 的跳过 | `tool/call`：`name = edit / write`，`arguments` 是 JSON 字符串 | `tool/result` 用 callId 配对，`isError` / `data.error` 为失败 | 前面的 `user/message` 且 `source.kind = user`；plugin / agent-message 等来源不算人类请求 | 绝对路径 |
+| kimi | `~/.kimi-code/sessions/` 下递归找 `wire.jsonl`（主 agent 和子 agent 各一份） | `context.append_loop_event` 里 `event.type = tool.call`，`name = Edit / Write`；`Write` 带 `mode=append` 的是追加 | `tool.result` 按 toolCallId 配对，`isError` 为失败 | `turn.prompt` 且 origin 是 user；`system_trigger` / `retry` / `turn.steer`（后台通知）不算 | 优先用事件上的 `display.path`（实测全是绝对路径），保留 `args.path` 原值；都没有时按 `state.json` 的 `workDir` 解析并标「推断」 |
 
-| agent | 会话记录 | 改文件的工具调用 | 「为什么改」 | 路径 |
-|---|---|---|---|---|
-| claude | `~/.claude/projects/*/*.jsonl` | assistant 消息里的 `tool_use`：`Edit{file_path, old_string, new_string, replace_all}`、`MultiEdit{file_path, edits[]}`、`Write{file_path, content}`、`NotebookEdit` | 前面最近一条 user 消息 | 绝对路径；记录行里有 `cwd` |
-| codex | `~/.codex/sessions/*/*/*/rollout-*.jsonl` | `custom_tool_call` / `function_call` 的 `apply_patch`：一段补丁文本，可能一次改多个文件（`*** Update File:` / `*** Add File:` / `*** Delete File:`） | 前面最近一条 user 消息 | 补丁里多为相对路径，按会话的 cwd 解析 |
-| dsh | `~/.dsh/sessions/*/session-*/session.v3.jsonl.zstd`：**多个 zstd 帧首尾相接**（一次性解压只能拿到第一帧，要按帧魔数切开逐帧解） | `tool/call` 事件，`name` 为 `edit` / `write`，`arguments` 是 JSON **字符串**：`{file_path, old_string, new_string}` / `{file_path, content}` | 前面最近的 `user/message` 事件 | 绝对路径 |
-| kimi | `~/.kimi-code/sessions/*/session_*/agents/*/wire.jsonl`（主 agent 和每个子 agent 各一份） | `context.append_loop_event` 里 `event.type = tool.call`，`name` 为 `Edit` / `Write`，`args: {path, old_string, new_string}` / `{path, content}` | 前面最近的 `turn.prompt` | **相对路径**，按同一会话 `state.json` 的 `workDir` 解析 |
-
-dsh 那份 `sessions/` 里还有 agentmem 自己以前经 dsh 命令行叫模型留下的会话（cwd 是 `~/.agentmem/dsh-sandbox`），跳过。
+**dsh 的 zstd 读法**：按 RFC 8878 的帧结构（帧头 → 各块的 3 字节块头 → 最后一块 → 可选校验和）算出每一帧的确切边界，再逐帧交给 Node 的解码器。
+不再「按魔数切」（复核给出了确定反例：压缩数据里可以出现魔数）。尾帧不完整 = 还在写，停在它的起点下次再读，不算坏帧；中间坏帧记下 offset 当作缺口、报出来。
+帧不等于事件：一帧可以有多行，跨帧的半行按行拼接处理。（参考 dsh 自己的 `scanZstdFrames`，但不调用它会修复 / 改写源文件的接口。）
 
 ## 存什么
 
-每个 agent 一个只追加的文件 `~/.agentmem/chain/<agent>.jsonl`，一行一次改动：
+`~/.agentmem/chain/<agent>.jsonl`，只追加，两种行：
 
 ```json
-{ "id": "<sha256(agent|会话文件|工具调用 id 或行号|第几个文件)> 前 24 位",
-  "ts": "改动发生的时间（会话记录里的时间戳）", "agent": "claude",
-  "session": "会话文件路径", "cwd": "...", "file": "规范化后的绝对路径",
-  "op": "edit | write | patch-update | patch-add | patch-delete",
-  "old": "改前（edit / patch）", "new": "改后", "content": "全文（write / patch-add）",
-  "request": "引起这次改动的用户请求，前 500 字",
-  "redacted": "secret-path | secret-content | 无", "truncated": false, "sha256": "超长时内容的哈希", "len": 12345 }
+{ "kind": "op", "id": "…", "agent": "codex", "session": "<逻辑会话 id>", "sub": "<子 agent / 子会话 id 或 main>",
+  "call": "<原生调用 id>", "nested": 0, "fileIndex": 0, "parser": 1,
+  "ts": "…", "op": "edit | write | append | notebook-edit | patch-update | patch-add | patch-delete | patch-move | unknown",
+  "path": { "raw": "src/a.ts", "cwd": "C:\\repo", "resolved": "C:\\repo\\src\\a.ts", "canonical": "…", "flavor": "win32 | posix", "inferred": false },
+  "moveTo": null,
+  "request": { "kind": "human | task | unknown", "at": "<位置>", "snippet": "前 200 字（脱敏后）" },
+  "src": { "file": "<会话文件>", "at": "<字节偏移或帧偏移+行>", "hash": "<该次调用参数原文的 sha256>" },
+  "status": "pending" }
+{ "kind": "status", "agent": "codex", "session": "…", "call": "…", "status": "ok | error | unknown", "ts": "…" }
 ```
 
-- **id 由来源确定**（同一次工具调用永远得到同一个 id）：中途被杀、重扫同一段时，按 id 去重，不会记两遍。
-  这比 scribe 那套「写临时件 → 存水位 → 改名」简单：修改历史没有审核环节，记两遍的唯一代价就是重复，按 id 就能挡。
-- **超长**：old / new / content 单项超过 20KB 时只存头尾各 2KB + sha256 + 长度，标 `truncated`（实测 30 天里 1569 次中只有 32 次超过）。
-- **密钥**：路径像密钥的（`.env*`、`*.pem`、`*.key`、`id_rsa*`、含 `credential` / `secret` 的文件名）只记元数据，不记内容，标 `redacted: secret-path`；
-  内容里出现像密钥的串（`sk-…`、`AKIA…`、`-----BEGIN … PRIVATE KEY-----`、`ghp_…`）就把那一段替换成 `[REDACTED]`，标 `secret-content`。
-  这是修改历史比记忆库**更危险**的地方：它存的是原文，而 agent 改 `.env` 是常事（实测 30 天 4 次）。
+- **id = sha256(agent | 逻辑会话 id | 子 agent | 原生调用 id | 嵌套序号 | 文件序号 | 解析器版本)** 前 24 位 —— **不含会话文件的路径和行号**。
+  claude 同一事件会在不同会话文件里重放（复核实测 12 个调用 id 出现在多个文件），按 sessionId + 调用 id 识别为同一条。
+  解析器升级改变了拆法时 `parser` 加一，旧记录照留、查询时以新版本为准（不做迁移）。
+- **状态单独成行**：调用和结果可能隔了好几轮扫描才出现。先记 op（status=pending），结果出现时追加一行 status；查询时按 (agent, session, call) 取最新状态。不需要跨扫描保存「未配对的调用」。
+- 去重：每次扫描开始把该 agent 的 chain 文件**流式读一遍**、建 id 集合，之后只查内存（复核指出逐条读整个文件会变成平方级）。
+- **只存的文本**：路径、请求摘要（≤ 200 字）。请求摘要过统一脱敏（见下）。改动内容一个字都不存，只存哈希。
 
-## 怎么扫
+## 扫描与水位
 
-- 独立的一步 `memo history --scan`，auto worker 里排在 scribe 之前，拿同一把 writer 锁。
-- 自己的水位 `~/.agentmem/chainmark.json`（每个会话文件扫到哪一行 / 哪一帧），**和 scribe 的水位无关**：
-  scribe 只处理「过了预筛、要送模型」的窗口，修改历史要每一次改动都记。
-- 只读完整的行（和 scribe 一样，见 `completeLines`）；dsh 的 zstd 按帧数记水位，坏帧跳过并计数报出。
-- **冷启动回填全部历史**：不调模型，只花磁盘和时间。第一次跑报进度；之后每次只扫新增部分。
-  （scribe 冷启动不回填是因为每个窗口都要叫模型；这里没有这个成本。）
-- 读不了的文件：本轮跳过、水位不动、报出来（同 scribe）。
+- `memo history --scan`：auto worker 里排在 scribe 之前，**每轮最多跑 5 分钟**（冷启动回填分几轮做完，每轮推进水位并报进度），用单独的锁 `chain`，不占 scribe / review 的 writer 锁。
+- 水位 `~/.agentmem/chainmark.json`，每个源文件：`{ 文件身份（NTFS 文件索引）、已读到的字节偏移（只到最后一个完整行 / 完整帧为止）、偏移前 4KB 的哈希、最近一条人类请求的位置、codex 当时的 cwd、解析器版本 }`。
+  - 文件变短、偏移前那 4KB 的哈希对不上、文件身份变了 → 判为被改写，**从头重扫**，靠 id 去重，不会记两遍；宁可重扫，不许静默漏记。
+  - 源文件被删：水位留着、报一次「源已不在」，已有索引照留。
+- 提交顺序：追加 op / status 行并回读确认 → 再原子写水位（tmp + rename）。中途被杀 → 下次从旧水位重扫、按 id 去重。
 
-## 怎么查
+## 脱敏
+
+只有「请求摘要」会进 chain，**统一对它做**：常见密钥格式（`sk-…`、`ghp_…`、`AKIA…`、JWT、`Bearer …`、`-----BEGIN … PRIVATE KEY-----`、URL 里的 `user:pass@`、`password=` / `token=` / `secret=` 后面的值）替换成 `[REDACTED]`。
+回源显示改动内容时同样过这一遍（`--raw` 才显示原文）。路径本身不脱敏（路径是索引的主键）。
+诚实的上限：没有特征的密码、拆开或编码过的值识别不了 —— 但方案 A 只在摘要里存 200 字，曝光面比第一稿（复制全部原文）小得多。
+
+## 查询
 
 ```
-memo history <路径或目录> [--grep 文本] [--agent claude] [--since 2026-10-01] [--limit 20] [--full]
+memo history <路径或目录> [--grep 文本] [--agent kimi] [--since 2026-10-01] [--limit 20] [--diff] [--raw]
 ```
 
-- 路径不区分大小写、`/` 与 `\` 等价（Windows）；给目录就列目录下所有文件的改动。
-- 默认最新在前，每条显示：时间、agent、op、用户请求（截短）、改动（old → new 的行级对比，截短；`--full` 给全文）。
-- 只读，不拿锁。
+- 匹配：按路径**分段**比较（`C:\repo` 不匹配 `C:\repo2`）；win32 路径不分大小写、`/` `\` 等价；posix 路径（WSL、Linux）原样比较、不互相映射；
+  同时比 raw / resolved / canonical（canonical 是**采集时**解析的真实路径，处理 8.3 短名、junction；不在查询时用当前 realpath 重解释旧记录）。
+- 排序按事件时间；同一时间按 (会话, 调用, 序号)。
+- `--diff`：回源取出那次调用的参数，核对哈希后显示 old → new（截短）；原记录不在或哈希不符，显示「内容已不可得」。
+- 只读，不拿锁；只认能解析的完整行。
 
-## 六问自查（G4）
+## 怎么证明没漏（复核：「提取数非 0」抓不住部分丢失）
 
-1. **跑 20 次后哪里会腐烂**：四家的会话格式。各家 CLI 自动升级时会改格式（dsh 已经从「一行会话头」变成多帧 v3）。
-   对策：`memo history --probe` 对每家最新的几个会话跑提取器、报「看到多少次改动」，挂在验收里；某家突然变成 0 就是格式变了。谁更新：发现时由我改提取器。
-2. **第一次失败时**：某家格式变了 → 提取到 0 条，不报错（这是最危险的「失败是绿色的」）。对策同上：probe 里「最近 N 天有写操作的会话却提取到 0 条改动」直接报红。
-3. **冷启动**：回填全部历史，见上。
-4. **成本超过收益的边界**：存储（实测 claude 30 天 4.3MB，四家估计每月 ≤ 20MB，可接受）；冷启动回填时间（几百 MB 会话记录，一次性）。
-   `request` 字段让每条都带一段用户原话 —— 量大时是主要体积，截到 500 字。
-5. **下一个瓶颈**：查询时全文件扫描。按每月 20MB 估，一年 240MB 时线性扫描会慢；到那时再加按文件路径的索引（SQLite）。现在不做。
-6. **永远需要人的部分**：密钥判断只能按路径和常见格式猜，猜不到的密钥会原样进修改历史 —— 这是诚实的上限。修改历史只存本机，不同步、不随仓库分发。
+- **固定夹具**：每家一份脱敏后的小会话样本（含失败调用、子会话、exec 包装的补丁、mode=append、相对路径、重放），验收逐条核对提取结果。
+- **独立的粗计数**：`memo history --probe` 对每家最近的会话，用一个**不经过解析器**的粗规则（原始行里匹配改文件工具名）数「候选次数」，再和解析器提取的次数比；
+  对不上的逐条列出（是新工具、新格式、还是解析失败）。粗计数和解析器是两套代码，前者坏了不会让后者「看起来对」。
+
+## 六问自查
+
+1. **20 次后哪里腐烂**：各家会话格式、工具名、子 agent 布局都会随 CLI 升级变；解析器拆法会变（`parser` 版本号）。谁更新：probe 报差异时由我改适配器、补夹具。
+2. **第一次失败**：某家改了格式 → probe 的粗计数和解析结果对不上 → 报红（不是等到「提取到 0」）。
+3. **冷启动**：回填全部现存历史，每轮 5 分钟分批推进（本机现存约 483MiB 原始会话，复核实测解析本身是秒级）。
+4. **成本边界**：只存索引，每条约几百字节；`--diff` 回源要读原会话文件，单次查询按需读。
+5. **下一个瓶颈**：覆盖率和归因正确性，不是查询速度（复核实测 240MiB 线性查询 0.2–0.4 秒）。
+6. **永远需要人**：新工具 / 新格式的适配；「请求」与改动的因果判断；原会话记录被删后的内容不可恢复。
 
 ## 已知边界
 
-- shell 命令改的文件不记（见「不做什么」）。
-- codex 的 `apply_patch` 补丁格式如果解析失败，整条补丁存原文、不拆文件（`op: patch-raw`），不丢。
-- kimi 的相对路径靠 `state.json` 的 `workDir`；读不到就存相对路径并标 `cwd: 未知`。
-- 同一个文件被两个 agent 同时改时，各自记各自的；不做冲突合并（修改历史只记录，不还原）。
+- shell 命令改的文件不记；codex `exec` 里不是字符串字面量的补丁只记位置、不拆文件。
+- 原会话记录被删后只剩索引（方案 A 的代价）。
+- dsh 子会话 fork 会复制父会话事件：本机实测未出现重放（750 个 callId 全局唯一），按 (会话, callId) 去重兜底。
+
+## 对照第一稿复核
+
+| 复核项 | 本稿处理 |
+|---|---|
+| A2 codex 主要补丁在 exec 里 | 静态识别 `tools.apply_patch(字面量)`；不执行代码 |
+| A3 dsh 子会话目录漏掉 | 递归按文件名发现 |
+| A1/A3/A4 把失败当修改、把工具回显当请求 | 调用 / 结果配对存状态；请求按来源分类 |
+| A4 kimi 路径 / append | 优先 display.path；append 单列 |
+| A5 魔数切帧 | 按帧结构解析，尾帧等待、坏帧记缺口 |
+| B id 含路径 | 逻辑身份，不含路径和行号 |
+| B 逐条读文件去重 | 每次扫描建一次内存集合 |
+| C 行号水位静默漏记 | 字节偏移 + 锚点哈希 + 文件身份，变了就重扫 |
+| C 跨扫描的上下文 | 状态单独成行；水位里存最近请求位置和 cwd |
+| D 脱敏不全、原文兜底 | 不存内容；只有请求摘要，统一脱敏 |
+| E 回填占锁太久 | 单独的锁，每轮 5 分钟分批 |
+| F 路径 | 分段匹配、按 flavor、采集时存 canonical |
+| G probe 自证循环 | 夹具 + 独立粗计数 |
+| H 目标冲突 | 改成来源查询，不承诺版本保留 |
