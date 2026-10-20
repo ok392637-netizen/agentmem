@@ -126,7 +126,7 @@ memo pending           # 看待审的 + 被驳回的
 |---|---|---|
 | `claude` | `claude -p`，工具名单为空、不加载 MCP、不跑 hook、不落盘 | 工具名单是白名单，以后新增的工具也不会自动出现；不关 hook 的话召回 hook 会把无关记忆塞进审核提示 |
 | `deepseek` / `kimi` | `bin/llm-api.mjs` 直接调 API（密钥取自 `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`），起的时候带 `NODE_USE_ENV_PROXY=1` | 没有任何工具、没有会话文件，从构造上就动不了手；Node 自带的 fetch 默认不认 `HTTPS_PROXY`，不带这个开关时必须走代理的网络里会直连失败；错误输出先抹掉密钥（有的服务在 401 里回显收到的 Authorization） |
-| `codex` | `codex exec`，只读沙盒、不读 `config.toml`、关子 agent（`agents.enabled=false`）、逐个关掉各类工具功能 | 需要判断力的环节（审 claude 的候选）用它（用户 2026-10-20 判断 Kimi 明显弱于 Codex）。⚠️ 关不干净：工具只能按功能逐个关（黑名单），实测关完还剩 shell / 打补丁（只读沙盒挡写）、MCP 资源读取和联网搜索，自动升级加了新功能就可能漏 |
+| `codex` | `codex exec`，只读沙盒、不读 `config.toml`、关子 agent（`agents.enabled=false`）、逐个关掉各类工具功能 | 需要判断力的环节（审 claude 的候选）用它：作者实际使用中，它在这类判断上比同价位的 API 模型可靠。⚠️ 关不干净：工具只能按功能逐个关（黑名单），实测关完还剩 shell / 打补丁（只读沙盒挡写）、MCP 资源读取和联网搜索，自动升级加了新功能就可能漏 |
 
 提示一律从**标准输入**送，不经命令行。配置里的 `model` 只认字母、数字和 `. _ - : /`：claude 是经 `cmd.exe /c claude.cmd` 起的，
 cmd 会再解释一遍参数 —— Codex 第二十轮复核实测，`model` 写成 `safe&echo…&rem` 就多执行了一条命令、还把后面的安全参数截掉了；
