@@ -156,6 +156,8 @@ async function embedder() {
 
 // e5 模型要求查询句加 "query: "、被检索的文档加 "passage: " 前缀。
 async function embedMany(texts, prefix) {
+  // 验收用：模拟嵌入模型挂了（下载不到、加载失败）。review 的逐字查重必须不靠它（第二十轮复核）
+  if (process.env.AGENTMEM_FAULT === 'embed-fail') throw Object.assign(new Error('注入的嵌入失败'), { code: 'EMBED_FAIL' });
   const pipe = await embedder();
   const out = [];
   for (const t of texts) {
@@ -330,6 +332,7 @@ async function syncIndex(db, { quiet = true } = {}) {
   // 先把待办全收集起来，再统一算向量：算向量是这里唯一慢的一步，
   // 批量做才好给进度，也避免在事务里干耗。
   const pending = [];
+  const marks = [];
   for (const f of files) {
     if (!f.endsWith('.jsonl')) continue;
     // 只认完整的行：add 不加锁，读的这一刻可能有人正写到一半（见 lib/jsonl.mjs 的 completeLines）。
@@ -339,9 +342,9 @@ async function syncIndex(db, { quiet = true } = {}) {
     for (const line of lines.slice(done)) {
       try { pending.push(JSON.parse(line)); } catch { /* 坏行跳过，不让一行毁掉索引 */ }
     }
-    setMark.run(f, lines.length);
+    marks.push([f, lines.length]);
   }
-  if (!pending.length) return 0;
+  if (!marks.length) return 0;
 
   // 墓碑：`memo forget <id>` 往日志里追加一条 {forget: 目标id}，这里据此把它从索引里删掉。
   //
@@ -351,23 +354,22 @@ async function syncIndex(db, { quiet = true } = {}) {
   // 于是假记忆进库。日志是 append-only 真相源不能改，所以用墓碑：
   // 原记录留着（「当时确实这么认为」也是事实），但不再被检索到。
   const graves = pending.filter((r) => r && r.forget).map((r) => String(r.forget));
-  if (graves.length) {
-    const delMem = db.prepare('DELETE FROM mem WHERE id=?');
-    const delVec = db.prepare('DELETE FROM vec WHERE id=?');
-    db.transaction(() => { for (const g of graves) { delMem.run(g); delVec.run(g); } })();
-  }
   const live = pending.filter((r) => r && !r.forget && !graves.includes(String(r.id)));
-  if (!live.length) return 0;
 
-  db.transaction(() => { for (const r of live) indexOne(db, r); })();
-
-  if (!quiet) process.stderr.write(`  正在为 ${live.length} 条算向量…\n`);
-  const vectors = await embedMany(
-    live.map(r => `${r.title || ''}\n${r.text || ''}`),
-    'passage: '
-  );
+  // 先算向量，再把墓碑、全文索引、向量、水位放进同一个事务一起提交。
+  // Codex 第二十轮复核：原来先推进水位、写全文索引，最后才算向量 —— 向量那步失败，
+  // 这几条就「水位已过、向量没有」，以后再也补不上，审核前查重和语义检索都看不到它们。
+  // 现在向量失败就什么都不提交，下一次从旧水位重来（全文索引没写过，不会重复）。
+  if (!quiet && live.length) process.stderr.write(`  正在为 ${live.length} 条算向量…\n`);
+  const vectors = live.length
+    ? await embedMany(live.map(r => `${r.title || ''}\n${r.text || ''}`), 'passage: ')
+    : [];
+  const delMem = db.prepare('DELETE FROM mem WHERE id=?');
+  const delVec = db.prepare('DELETE FROM vec WHERE id=?');
   db.transaction(() => {
-    live.forEach((r, i) => putVec.run(r.id, vecToBlob(vectors[i])));
+    for (const g of graves) { delMem.run(g); delVec.run(g); }
+    live.forEach((r, i) => { indexOne(db, r); putVec.run(r.id, vecToBlob(vectors[i])); });
+    for (const [f, n] of marks) setMark.run(f, n);
   })();
 
   return live.length;

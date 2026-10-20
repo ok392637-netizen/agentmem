@@ -9,7 +9,9 @@
 // 也不经命令行传提示：命令行有长度上限，dsh 那条路为此带出了一整套长度估算（第十七到十九轮复核）。
 //
 // 失败一律非零退出、原因写 stderr：HTTP 状态码 + 响应开头，调用方（runModel）据此判运行故障。
-// 密钥只从 --key-env 指定的环境变量读，不接受命令行传入（命令行同一用户的进程都看得到）。
+// 密钥只从 --key-env 指定的环境变量读，不接受命令行传入（命令行同一用户的进程都看得到）；
+// 所有输出（包括错误）都先抹掉密钥：有的服务在 401 的响应里会把收到的 Authorization 原样回显（第二十轮复核）。
+// 代理：调用方（runModel）起这个进程时设 NODE_USE_ENV_PROXY=1，Node 自带的 fetch 才会照 HTTPS_PROXY / NO_PROXY 走。
 import process from 'node:process';
 
 const argOf = (name) => {
@@ -22,12 +24,20 @@ const argOf = (name) => {
 class Fail extends Error {}
 const fail = (msg) => { throw new Fail(msg); };
 
+let key = '';
+// 抹掉这次用的密钥和任何 Bearer 凭据（密钥太短时不按原文抹，免得把正常文字抹成一片）
+const scrub = (t) => {
+  let s = String(t);
+  if (key.length >= 8) s = s.split(key).join('[REDACTED]');
+  return s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+};
+
 async function main() {
   const base = argOf('--base');
   const keyEnv = argOf('--key-env');
   const model = argOf('--model');
   if (!base || !keyEnv || !model) fail('用法：--base <URL> --key-env <环境变量名> --model <模型>');
-  const key = process.env[keyEnv];
+  key = process.env[keyEnv] || '';
   if (!key) fail(`环境变量 ${keyEnv} 没有设`);
 
   let prompt = '';
@@ -50,16 +60,18 @@ async function main() {
   if (!res.ok) fail(`HTTP ${res.status}：${body.replace(/\s+/g, ' ').slice(0, 200)}`);
   let j;
   try { j = JSON.parse(body); } catch { fail(`返回的不是 JSON：${body.slice(0, 200)}`); }
-  const choice = j.choices && j.choices[0];
+  const choice = j && Array.isArray(j.choices) ? j.choices[0] : null;
   const content = choice && choice.message && choice.message.content;
   // 没有正文就是失败（不能当成「模型说了空话」交回去 —— 那会被当成判不出、悄悄留着，看不出是被截断了）
   if (typeof content !== 'string' || !content.trim()) fail(`没有回答正文（finish_reason=${choice && choice.finish_reason}）`);
+  // 输出到上限被截断：正文可能是半截的 JSON / 半句判词，不能当结论用（第二十轮复核）
+  if (choice.finish_reason === 'length') fail('回答被截断（finish_reason=length）');
   process.stdout.write(content);
 }
 
 try {
   await main();
 } catch (e) {
-  process.stderr.write(`llm-api: ${e instanceof Fail ? e.message : (e && e.stack) || e}\n`);
+  process.stderr.write(`llm-api: ${scrub(e instanceof Fail ? e.message : (e && e.stack) || e)}\n`);
   process.exitCode = 1;
 }

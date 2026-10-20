@@ -203,6 +203,32 @@ const whole13 = id13 ? fs.readFileSync(logFile, 'utf8').split('\n')
 ok('13 add 第一次被拆开时自己重写，完整记录正好一条', code13 === 0 && !!id13 && whole13 === 1,
   `退出码 ${code13}；打印了「已记录」=${!!id13}；完整记录 ${whole13} 条（应为 1）`);
 
+// ---- 14. 建索引时算向量失败：不能「水位已经过去、向量却没有」，下一次必须补上，也不能把同一条记两遍
+// Codex 第二十轮复核：原来先推进水位、写全文索引，最后才算向量 —— 向量那步失败，这几条就永远不在向量表里，
+// 审核前查重和语义检索都看不到它们，只有手动重建索引才回来。
+const out14 = cli('alpha', ['add', '--title', '算向量失败之后下一次要补上的记录', '--text', '水位只在向量也写好之后才推进']);
+const id14 = (out14.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+let err14 = '';
+try {
+  execFileSync(process.execPath, [CLI, 'recall', '触发建索引'], {
+    env: { ...env('alpha'), AGENTMEM_FAULT: 'embed-fail' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+  });
+} catch (e) { err14 = String(e.stderr || e.message); }
+cli('alpha', ['recall', '再触发一次建索引']);
+// 在子进程里查：测试进程自己开着库，Windows 上句柄会挡住最后删临时目录
+const q14 = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "const v = !!db.prepare('SELECT 1 FROM vec WHERE id=?').get(process.argv[2]);",
+  "const m = db.prepare('SELECT count(*) AS n FROM mem WHERE id=?').get(process.argv[2]).n;",
+  'db.close(); console.log(JSON.stringify({ v, m }));',
+].join('\n'), path.join(HOME, 'index.sqlite'), id14], { cwd: REPO, encoding: 'utf8' }));
+const inVec14 = q14.v;
+const inMem14 = q14.m;
+ok('14 建索引时算向量失败，下一次补上向量，全文索引里也不重复',
+  /注入的嵌入失败/.test(err14) && inVec14 && inMem14 === 1,
+  `第一次注入的失败生效=${/注入的嵌入失败/.test(err14)}；下一次之后在向量表里=${inVec14}；全文索引里 ${inMem14} 条（应为 1）`);
+
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
 process.exit(results.every(r => r.pass) ? 0 : 1);

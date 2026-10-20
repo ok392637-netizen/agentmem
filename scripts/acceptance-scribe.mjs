@@ -44,6 +44,7 @@ const isReview = input.includes('【待审记忆】');
 fs.writeFileSync(${JSON.stringify(HOME)} + (isReview ? '/last-review.txt' : '/last-scribe.txt'), input, 'utf8');
 // 收到的完整命令行参数也留底（每家一份，记最后一次）：命令由 agentmem 生成，验收直接核对「不落盘」「不许用工具」的参数到没到
 fs.writeFileSync(${JSON.stringify(HOME)} + '/argv-' + who + '.json', JSON.stringify(process.argv.slice(3)), 'utf8');
+fs.writeFileSync(${JSON.stringify(HOME)} + '/proxyflag-' + who + '.txt', String(process.env.NODE_USE_ENV_PROXY), 'utf8');
 // 每一次 scribe 调用的输入都追加留底：大窗口分段之后，要看「每一段都真的交给了模型」，只看最后一次不够
 if (!isReview) fs.appendFileSync(${JSON.stringify(HOME)} + '/all-scribe.txt', input + '\\n=====\\n', 'utf8');
 if (mode === 'crash') { process.stderr.write('模型炸了\\n'); process.exit(1); }
@@ -359,11 +360,20 @@ const scribeSpawn = () => spawnSync(process.execPath, [CLI, 'scribe'], {
   env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: path.join(os.homedir(), '.agentmem', 'model-cache') },
   encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
+const INJECT_MARK = path.join(HOME, 'injected-marker.txt');
 const guardCases = [
   ['旧格式', (c) => { c.claude.run = ['node', STUB, 'claude']; }, /claude 还是旧格式/],
   ['不认识的 runner', (c) => { c.claude.runner = 'shell'; }, /claude 的 runner="shell" 不认识/],
   // 换个名字、自己写命令：名字不再决定检查什么，run 照样不认
   ['改名 + 自己写命令', (c) => { c.claudeSmall = { ...c.claude, run: ['claude.cmd', '-p'] }; delete c.claude; }, /claudeSmall 还是旧格式/],
+  // 第二十轮复核：model 原样进命令行，claude 经 cmd.exe /c claude.cmd 起，cmd 会执行 & 后面的命令、截掉后面的安全参数
+  ['model 里带 cmd 命令', (c) => { c.claude.model = `safe&echo.INJECTED>${INJECT_MARK}&rem`; }, /claude 的 model=.*不合法/],
+  // ["claude"] 会被转成属性名 "claude" 而通过 hasOwn；__proto__ 是继承来的名字
+  ['runner 是数组', (c) => { c.claude.runner = ['claude']; }, /claude 的 runner=\["claude"\] 不认识/],
+  ['runner 是继承来的名字', (c) => { c.claude.runner = '__proto__'; }, /claude 的 runner="__proto__" 不认识/],
+  // base：提示和这一家的密钥都会发过去 —— 只认 https 和本机回环的 http，不许带用户名密码
+  ['base 是别处的 http', (c) => { c.codex = { ...c.codex, runner: 'deepseek', base: 'http://example.com/v1' }; }, /codex 的 base=.*不合法/],
+  ['base 带用户名密码', (c) => { c.codex = { ...c.codex, runner: 'deepseek', base: 'https://u:p@example.com/v1' }; }, /codex 的 base=.*不合法/],
 ].map(([name, mutate, want]) => {
   const cfg = JSON.parse(goodCfg);
   mutate(cfg);
@@ -378,8 +388,9 @@ const guardCases = [
 });
 memo(['scribe']);                                        // 复原配置后把上面追加的几轮正常做掉，别留给后面
 fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
-ok('14 配置写不了命令：旧格式、不认识的 runner、改名后自己写命令，都在调模型之前拦下', guardCases.every(([, pass]) => pass),
-  guardCases.map(([name, pass, msg]) => `${name}：拦下=${pass}（${msg}）`).join('；'));
+ok('14 配置写不了命令：旧格式、不认识的 runner、改名后自己写命令、model 里带 cmd 命令、不合法的 base，都在调模型之前拦下',
+  guardCases.every(([, pass]) => pass) && !fs.existsSync(INJECT_MARK),
+  `${guardCases.map(([name, pass, msg]) => `${name}：拦下=${pass}（${msg}）`).join('；')}；注入的命令没执行=${!fs.existsSync(INJECT_MARK)}`);
 
 // ---- 14b. 生成的命令里「不落盘」「不许用工具」的参数确实到了模型进程，配置里多写的东西进不去
 // 桩把收到的完整参数落盘（argv-<谁>.json），这里直接核对。2026-10-12 事故：scribe 叫的 claude -p 带着全部工具，
@@ -407,14 +418,32 @@ fs.writeFileSync(cfgPath, goodCfg, 'utf8');
 const gotClaude = argvOf('claude');
 const gotCodex = argvOf('codex');
 const claudeOk = JSON.stringify(gotClaude) === JSON.stringify(want14.claude);
-const pairs = (a, k) => (a || []).flatMap((x, i) => (x === k ? [a[i + 1]] : []));
-const codexOk = !!gotCodex && gotCodex[0] === 'exec' && gotCodex.includes('--ephemeral') && gotCodex.includes('--ignore-user-config')
-  && pairs(gotCodex, '-s').join() === 'read-only' && ['apps', 'plugins', 'computer_use', 'browser_use', 'hooks'].every((f) => pairs(gotCodex, '--disable').includes(f))
-  && !gotCodex.includes('--enable') && gotCodex[gotCodex.length - 1] === '-';
+// 整组逐字比较：这份清单在这里独立写一遍（不从 scribe.mjs 读），少关一项、多开一项都会红
+const CODEX_OFF_SPEC = ['apps', 'plugins', 'remote_plugin', 'browser_use', 'browser_use_external', 'computer_use', 'hooks',
+  'image_generation', 'multi_agent', 'goals', 'skill_mcp_dependency_install', 'skill_search', 'tool_suggest',
+  'view_image', 'sleep_tool', 'in_app_browser', 'workspace_dependencies', 'worktrees'];
+const wantCodex = ['exec', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '-m', 'stub',
+  '-c', 'model_reasoning_effort=low', '-c', 'agents.enabled=false', '-s', 'read-only', ...CODEX_OFF_SPEC.flatMap((f) => ['--disable', f]), '-'];
+const codexOk = JSON.stringify(gotCodex) === JSON.stringify(wantCodex);
 fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
-ok('14b 模型进程收到的参数：claude 一字不差是那一组（不落盘、无工具、无 MCP、无 hook），codex 只读 + 不读用户配置 + 关掉各类工具',
-  claudeOk && codexOk,
-  `claude 参数一致=${claudeOk}（收到 ${JSON.stringify(gotClaude).slice(0, 160)}）；codex=${codexOk}（${JSON.stringify(gotCodex).slice(0, 120)}…）`);
+// 第二道防线：经 cmd.exe 起的命令里有 cmd 元字符就不跑（model 已在配置校验里挡掉，这里直接往可执行文件那段塞一个）
+const STUB_CMD14 = path.join(HOME, 'stub14.cmd');
+fs.writeFileSync(STUB_CMD14, `@node "${STUB}" %*\r\n`, 'utf8');
+const META_MARK = path.join(HOME, 'meta-marker.txt');
+fs.appendFileSync(CT_FILE, claudeTurn('cmd 元字符的第二道防线', ['Write']), 'utf8');
+resetCalls();
+const r14m = spawnSync(process.execPath, [CLI, 'scribe'], {
+  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: path.join(os.homedir(), '.agentmem', 'model-cache'),
+    AGENTMEM_RUNNER_EXEC: JSON.stringify({ ...JSON.parse(process.env.AGENTMEM_RUNNER_EXEC), claude: [STUB_CMD14, 'claude', `x&echo.HIT>${META_MARK}`] }) },
+  encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
+const metaOk = !fs.existsSync(META_MARK) && calls().length === 0 && /元字符/.test(r14m.stderr);
+memo(['scribe']);                                        // 把这一段正常做掉
+fs.rmSync(path.join(HOME, 'pending'), { recursive: true, force: true });
+ok('14b 模型进程收到的参数一字不差：claude 那一组（不落盘、无工具、无 MCP、无 hook），codex 那一组（只读、不读用户配置、关子 agent、关各类工具）；cmd 元字符不跑',
+  claudeOk && codexOk && metaOk,
+  `claude 参数一致=${claudeOk}（收到 ${JSON.stringify(gotClaude).slice(0, 160)}）；codex 参数一致=${codexOk}（${JSON.stringify(gotCodex).slice(0, 120)}…）；`
+  + `cmd 元字符没执行、没叫模型、报了出来=${metaOk}`);
 
 // ---- 15. 两个 review 同时跑，同一个候选只能进库一次（回归：真的重复了）
 // 原先流程是「读 pending → 叫模型（30 秒）→ 写 log → 删文件」，那 30 秒里
@@ -1349,9 +1378,23 @@ scribeRun();
 const lastIn = readOr(path.join(HOME, 'last-scribe.txt'), '');
 const c29v4 = calls().length === 2 && lastIn.includes('你刚才给的引证') && lastIn.includes('…（后面略）') && lastIn.length < 20000;
 fs.writeFileSync(MODE, 'worthless', 'utf8');
-ok('29v4 一段的进程起不来：这个文件停在这一段、水位不动、别的文件照常做，下一轮接着做；重问提示里的错引文被截短',
-  b1 && b2 && c29v4,
+// (d) 两个一直送不出去的文件排在正常文件前面，每家本轮上限 2 次：进程没起来就不算一次调用，正常文件这一轮照样做到
+// （第二十轮复核实测：原来连续三轮都被两个坏文件占满上限，正常文件 0 次）
+const STUCK_A = path.join(CT, 'sess0a-stuck.jsonl');
+const STUCK_B = path.join(CT, 'sess0b-stuck.jsonl');
+fs.writeFileSync(STUCK_A, claudeTurn('记号 STUCK-TWO 第一个坏文件', ['Edit']), 'utf8');
+fs.writeFileSync(STUCK_B, claudeTurn('记号 STUCK-TWO 第二个坏文件', ['Edit']), 'utf8');
+fs.appendFileSync(CT_FILE, claudeTurn('记号 HEALTHY-AFTER 排在后面的正常文件', ['Edit']), 'utf8');
+fs.writeFileSync(MODE, 'worthless', 'utf8');
+fs.rmSync(path.join(HOME, 'all-scribe.txt'), { force: true });
+scribeRun({ AGENTMEM_FAULT: 'candidate-error:STUCK-TWO', AGENTMEM_SCRIBE_MAX_CALLS: '2' });
+const d29v4 = readOr(path.join(HOME, 'all-scribe.txt'), '').includes('HEALTHY-AFTER');
+fs.rmSync(STUCK_A, { force: true });
+fs.rmSync(STUCK_B, { force: true });
+ok('29v4 一段的进程起不来：这个文件停在这一段、水位不动、别的文件照常做，下一轮接着做；送不出去的不占调用次数；重问提示里的错引文被截短',
+  b1 && b2 && c29v4 && d29v4,
   `(b) 停在那段、别的文件照做=${b1}，下一轮接着做掉=${b2}；(c) 重问送出去且错引文被截短=${c29v4}（重问提示 ${lastIn.length} 字）；`
+  + `(d) 两个坏文件在前、上限 2，后面的正常文件照样做到=${d29v4}；`
   + `stderr：${r29v4b.stderr.replace(/\s+/g, ' ').slice(0, 160)}`);
 
 // ---- 29v7. 直接调 API 的那一家（deepseek / kimi 走 bin/llm-api.mjs）：提示从标准输入送到 API，密钥只走请求头；
@@ -1370,6 +1413,12 @@ const srv = http.createServer((req, res) => {
     const mode = fs.readFileSync(modeFile, 'utf8').trim();
     fs.appendFileSync(logFile, JSON.stringify({ url: req.url, auth: req.headers.authorization, body: JSON.parse(b || '{}') }) + '\\n');
     if (mode === '502') { res.writeHead(502); res.end(); return; }
+    if (mode === '401echo') { res.writeHead(401); res.end('invalid key: ' + req.headers.authorization); return; }
+    if (mode === 'truncated') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"accept":true,"reason":"忠实' }, finish_reason: 'length' }] }));
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ choices: [{ message: { content: '先想想……\\n{"accept":true,"reason":"忠实于原文"}' }, finish_reason: 'stop' }] }));
   });
@@ -1409,14 +1458,41 @@ fs.rmSync(PEND, { recursive: true, force: true });
 for (const n of ['v7b1', 'v7b2', 'v7b3']) plantAs(n, 'codex');
 const r29v7b = runReview(env29v7);
 const b29v7 = fakeReqs().length === 2 && jsons().length === 3 && /HTTP 502/.test(r29v7b.stderr) && /审核者 dsh 本轮不可用，跳过 1 条/.test(r29v7b.stdout);
-const leaked = [r29v7a, r29v7b].some((r) => `${r.stdout}${r.stderr}`.includes(KEY29));
+// (c) 有的服务在 401 的响应里把收到的 Authorization 原样回显：错误输出里不许出现密钥（第二十轮复核）
+fs.writeFileSync(FAKE_MODE, '401echo', 'utf8');
+fs.rmSync(PEND, { recursive: true, force: true });
+plantAs('v7c', 'codex');
+const r29v7c = runReview(env29v7);
+const c29v7 = /HTTP 401/.test(r29v7c.stderr) && /REDACTED/.test(r29v7c.stderr);
+const bodyLeak = fakeReqs().some((r) => JSON.stringify(r.body).includes(KEY29));
+// (d) 回答到上限被截断（finish_reason=length）：按运行失败算，半截的判词不能当结论
+fs.writeFileSync(FAKE_MODE, 'truncated', 'utf8');
+fs.rmSync(PEND, { recursive: true, force: true });
+plantAs('v7d', 'codex');
+const r29v7d = runReview(env29v7);
+const d29v7 = jsons().length === 1 && /被截断/.test(r29v7d.stderr);
+// (e) 走代理：直接调 API 的那一家起的时候要带 NODE_USE_ENV_PROXY=1（Node 自带的 fetch 默认不认 HTTPS_PROXY，
+//     第二十轮复核实测必须走代理的网络里会直连失败）；claude 那一家不带。Node 收到这个开关之后怎么走代理是 Node 的事，
+//     这里核对的是我们有没有把开关交给它（Node 对回环地址一律直连，没法用本地假代理端到端测）。
+for (const w of ['dsh', 'claude']) fs.rmSync(path.join(HOME, `proxyflag-${w}.txt`), { force: true });
+fs.rmSync(PEND, { recursive: true, force: true });
+plantAs('v7e1', 'codex');
+plantAs('v7e2', 'dsh');
+runReview();                                        // 默认桩替换：dsh 那一家（deepseek runner）和 claude 都换成桩
+const flagDs = readOr(path.join(HOME, 'proxyflag-dsh.txt'), '');
+const flagCl = readOr(path.join(HOME, 'proxyflag-claude.txt'), '');
+const e29v7 = flagDs === '1' && flagCl === 'undefined';
+const leaked = [r29v7a, r29v7b, r29v7c].some((r) => `${r.stdout}${r.stderr}`.includes(KEY29)) || bodyLeak
+  || readOr(path.join(HOME, 'auto.log'), '').includes(KEY29);
 fakeProc.kill();
 fs.writeFileSync(cfgPath, goodCfg, 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
 ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
-  a29v7 && b29v7 && !leaked,
+  a29v7 && b29v7 && c29v7 && d29v7 && e29v7 && !leaked,
   `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
-  + `(b) 502 两次后熔断=${b29v7}；输出里没有密钥=${!leaked}；stderr：${r29v7b.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
+  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(d) 回答被截断按失败算=${d29v7}；`
+  + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；输出和请求体里都没有密钥=${!leaked}；`
+  + `stderr(c)：${r29v7c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 
 // ---- 29w3. 审核前对着现在的库再查一次重复：同一批里讲同一件事的几条，第一条进库后，
 // 逐字相同的直接驳回（不叫模型），很像的要带上库里那条交给审核者对照
@@ -1434,12 +1510,28 @@ fs.rmSync(path.join(HOME, 'last-review.txt'), { force: true });
 const r29w3 = runReview();
 const lastW3 = readOr(path.join(HOME, 'last-review.txt'), '');
 const dupRej = rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === T29W3).length;
-const w3ok = whoCalled('codex') === 2 && dupRej === 1 && lastW3.includes('【库里已有的一条很像的记忆】') && lastW3.includes(`标题：${T29W3}\n`);
+const nW3 = whoCalled('codex');
+const w3ok = nW3 === 2 && dupRej === 1 && lastW3.includes('【库里已有的一条很像的记忆】') && lastW3.includes(`标题：${T29W3}\n`);
 fs.rmSync(PEND, { recursive: true, force: true });
-ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回，只差一个字的带上库里那条交给审核者',
-  w3ok,
-  `叫了 codex ${whoCalled('codex')} 次（应为 2）；按逐字相同驳回 ${dupRej} 条（应为 1）；`
-  + `最后一条的审核提示里有库里那条=${lastW3.includes('【库里已有的一条很像的记忆】')}；${r29w3.stdout.trim().split('\n').pop()}`);
+// (b) 嵌入模型挂了：逐字相同的照样挡住（不靠嵌入和索引），很像的那一步降级成照候选原样审
+plantAs('w3d', 'claude', { title: T29W3, text: X29W3 });
+resetCalls();
+const r29w3b = runReview({ AGENTMEM_FAULT: 'embed-fail' });
+const w3b = whoCalled('codex') === 0 && jsons().length === 0 && rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === T29W3).length === 2;
+// (c) 驳回已经落盘、删候选失败：这一条到此为止，**不许接着审**（第二十轮复核：接着审又通过了，同一个 id 既驳回又进库）；
+//     下一轮认出已有结论、清理掉
+plantAs('w3e', 'claude', { title: T29W3, text: X29W3 });
+const idW3e = JSON.parse(fs.readFileSync(path.join(PEND, 'w3e.json'), 'utf8')).id;
+resetCalls();
+const r29w3c = runReview({ AGENTMEM_FAULT: 'dup-rm-fail' });
+const w3c1 = whoCalled('codex') === 0 && jsons().length === 1 && /已按逐字相同驳回，但删候选失败/.test(r29w3c.stderr) && idCount(idW3e) === 0;
+const r29w3d = runReview();
+const w3c2 = jsons().length === 0 && idCount(idW3e) === 0 && /清理/.test(r29w3d.stdout);
+ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回（嵌入模型挂了也照样），只差一个字的带上库里那条交给审核者；驳回落盘后不再接着审',
+  w3ok && w3b && w3c1 && w3c2,
+  `叫了 codex ${nW3} 次（应为 2）；按逐字相同驳回 ${dupRej} 条（应为 1）；`
+  + `最后一条的审核提示里有库里那条=${lastW3.includes('【库里已有的一条很像的记忆】')}；${r29w3.stdout.trim().split('\n').pop()}；`
+  + `(b) 嵌入挂了照样挡住=${w3b}；(c) 删候选失败时没接着审=${w3c1}、下一轮清理=${w3c2}`);
 
 
 // ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉
