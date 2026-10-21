@@ -59,7 +59,7 @@ fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
   dsh: { model: 'stub', format: 'dsh', transcripts: [path.join(HOME, 'dt', '*.json')], runner: 'deepseek' },
 }, null, 2));
 const ENV = {
-  ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+  ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'),
   AGENTMEM_HISTORY_SOURCES: JSON.stringify({ claude: [CT], codex: [XT] }),
 };
 const memo = (args, extra = {}) => {
