@@ -1427,6 +1427,11 @@ const srv = http.createServer((req, res) => {
     if (mode === '401pct') { res.writeHead(401); res.end('bad key=' + [...Buffer.from(k)].map((b) => '%' + b.toString(16).padStart(2, '0')).join('')); return; }
     if (mode === '401uesc') { res.writeHead(401); res.end('{"error":"bad key ' + [...k].map((c) => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '"}'); return; }
     if (mode === '401prefix') { res.writeHead(401); res.end('x'.repeat(190) + k); return; }
+    if (mode === '401pctUP') { res.writeHead(401); res.end('bad key=' + [...Buffer.from(k)].map((b) => '%' + b.toString(16).padStart(2, '0').toUpperCase()).join('')); return; }
+    if (mode === '401pctmix') { res.writeHead(401); res.end('bad key=' + [...Buffer.from(k)].map((b, i) => '%' + (i % 2 ? b.toString(16).padStart(2, '0').toUpperCase() : b.toString(16).padStart(2, '0'))).join('')); return; }
+    if (mode === '401partial') { res.writeHead(401); res.end('bad key=%' + Buffer.from(k)[0].toString(16) + k.slice(1)); return; }
+    if (mode === '401uescUP') { res.writeHead(401); res.end('{"error":"bad key ' + [...k].map((c) => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()).join('') + '"}'); return; }
+    if (mode === '401bearerq') { res.writeHead(401); res.end('upstream rejected Bearer "upstreamquoted0987654321" for you'); return; }
     if (mode === 'truncated') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content: '{"accept":true,"reason":"忠实' }, finish_reason: 'length' }] }));
@@ -1482,8 +1487,12 @@ const bodyLeak = fakeReqs().some((r) => JSON.stringify(r.body).includes(KEY29));
 //      删掉任一道照样绿；URL 编码、\u 转义、先截断后抹（截掉一半的密钥认不出来）都会漏
 const pct29 = [...Buffer.from(KEY29)].map((b) => '%' + b.toString(16).padStart(2, '0')).join('');
 const uesc29 = [...KEY29].map((c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')).join('');
+// 第二十二轮复核：十六进制大写、大小写混排、只转义一部分、带引号的 Bearer 原来都漏
+const pctMix29 = [...Buffer.from(KEY29)].map((b, i) => '%' + (i % 2 ? b.toString(16).padStart(2, '0').toUpperCase() : b.toString(16).padStart(2, '0'))).join('');
+const uescUP29 = [...KEY29].map((c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()).join('');
 const forms29 = {
   '401raw': [KEY29], '401other': ['upstreamtoken0987654321'], '401pct': [pct29, KEY29], '401uesc': [uesc29, KEY29], '401prefix': [KEY29.slice(0, 8)],
+  '401pctUP': [pct29.toUpperCase()], '401pctmix': [pctMix29], '401partial': [KEY29.slice(1)], '401uescUP': [uescUP29], '401bearerq': ['upstreamquoted0987654321'],
 };
 const c2fail = [];
 for (const [mode, bad] of Object.entries(forms29)) {
@@ -1524,7 +1533,7 @@ fs.rmSync(PEND, { recursive: true, force: true });
 ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
   a29v7 && b29v7 && c29v7 && c2v7 && d29v7 && e29v7 && !leaked,
   `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
-  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 五种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(d) 回答被截断按失败算=${d29v7}；`
+  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 十种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(d) 回答被截断按失败算=${d29v7}；`
   + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；输出和请求体里都没有密钥=${!leaked}；`
   + `stderr(c)：${r29v7c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 
@@ -1590,11 +1599,23 @@ plantAs('w3j', 'claude', { title: 'NUL碰撞A\u0000B', text: 'C 判据见 exactK
 resetCalls();
 runReview();
 const w3f = rejEntries().filter((r) => r.rejectedBy === 'script:dup' && String(r.title).startsWith('NUL碰撞A')).length === 0 && whoCalled('codex') === 1;
+// (g) 审**这一条**的模型调用期间，别的进程 add 了逐字相同的一条：模型说通过，也不能再进库一条（第二十二轮复核 C2：进库两条）
+const TG3 = '并发查重：模型审这一条的时候别人记了同一条';
+const XG3 = '模型调用要几十秒，期间另一个进程 memo add 了逐字相同的一条；通过之后进库之前要再查一次逐字键。判据见 cmdReview。';
+plantAs('w3k', 'claude', { title: TG3, text: XG3 });
+fs.writeFileSync(path.join(HOME, 'during.json'), JSON.stringify({ op: 'add', title: TG3, text: XG3 }));
+resetCalls();
+runReview();
+const live3 = fs.readdirSync(path.join(HOME, 'log')).filter((f) => f.endsWith('.jsonl'))
+  .flatMap((f) => fs.readFileSync(path.join(HOME, 'log', f), 'utf8').split('\n').filter(Boolean))
+  .map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((r) => r.title === TG3 && !r.forget).length;
+const w3g = whoCalled('codex') === 1 && live3 === 1 && jsons().length === 0
+  && rejEntries().filter((r) => r.rejectedBy === 'script:dup' && r.title === TG3).length === 1;
 ok('29w3 审核前对着现在的库查重：逐字相同的不叫模型直接驳回（嵌入模型挂了也照样），只差一个字的带上库里那条交给审核者；驳回落盘后不再接着审；审核途中别人 add / forget 也认得',
-  w3ok && w3b && w3c1 && w3c2 && w3d && w3e && w3f,
+  w3ok && w3b && w3c1 && w3c2 && w3d && w3e && w3f && w3g,
   `叫了 codex ${nW3} 次（应为 2）；按逐字相同驳回 ${dupRej} 条（应为 1）；`
   + `最后一条的审核提示里有库里那条=${lastW3.includes('【库里已有的一条很像的记忆】')}；${r29w3.stdout.trim().split('\n').pop()}；`
-  + `(b) 嵌入挂了照样挡住=${w3b}；(c) 删候选失败时没接着审=${w3c1}、下一轮清理=${w3c2}；(d) 途中别人 add 了同文=${w3d}；(e) 途中别人 forget 了=${w3e}；(f) NUL 拼接不撞键=${w3f}`);
+  + `(b) 嵌入挂了照样挡住=${w3b}；(c) 删候选失败时没接着审=${w3c1}、下一轮清理=${w3c2}；(d) 途中别人 add 了同文=${w3d}；(e) 途中别人 forget 了=${w3e}；(f) NUL 拼接不撞键=${w3f}；(g) 模型审这一条时别人 add 了同文、只进库一条=${w3g}（库里 ${live3} 条）`);
 
 
 // ---- 29q2. 引证：交给审核者、写进留档的必须是**原文**，不是模型写的引文；编造的短尾巴必须挡掉

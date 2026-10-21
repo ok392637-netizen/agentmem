@@ -245,7 +245,7 @@ const entered15 = fs.existsSync(`${gate15}.entered`);
 cli('beta', ['forget', id15, '--reason', '并发测试']);
 cli('beta', ['recall', '触发建索引乙']);
 fs.writeFileSync(gate15, '');
-await a15done;
+const code15 = await a15done;   // 第二十二轮复核：原来不看 A 的退出码，A 崩了也绿
 cli('alpha', ['recall', '触发建索引丙']);
 const q15 = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
   "import Database from 'libsql';",
@@ -256,8 +256,8 @@ const q15 = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-
   'db.close(); console.log(JSON.stringify({ m, v, dup }));',
 ].join('\n'), path.join(HOME, 'index.sqlite'), id15], { cwd: REPO, encoding: 'utf8' }));
 ok('15 两个进程同时建索引：被 forget 的不会被旧快照写回，全文索引没有重复 id',
-  entered15 && q15.m === 0 && q15.v === 0 && q15.dup === 0,
-  `A 停在算向量=${entered15}；被忘记的那条：全文 ${q15.m} 条、向量 ${q15.v} 条（都应为 0）；重复 id ${q15.dup} 个（应为 0）`);
+  entered15 && code15 === 0 && q15.m === 0 && q15.v === 0 && q15.dup === 0,
+  `A 停在算向量=${entered15}、退出码 ${code15}（应为 0）；被忘记的那条：全文 ${q15.m} 条、向量 ${q15.v} 条（都应为 0）；重复 id ${q15.dup} 个（应为 0）`);
 
 // ---- 16. 提交到一半失败（写了全文索引、向量还没写）：整批回滚，水位不动；下一次只提交一遍
 // 第二十一轮复核：只注入「算向量失败」测不到事务本身 —— 把整个事务去掉，第 14 条照样通过。
@@ -282,6 +282,82 @@ const end16 = peek();
 ok('16 提交到一半失败：整批回滚（全文、向量都没有），下一次恰好提交一遍',
   /注入的提交中途失败/.test(err16) && mid16.m === 0 && mid16.v === 0 && end16.m === 1 && end16.v === 1,
   `失败生效=${/注入的提交中途失败/.test(err16)}；失败后 全文 ${mid16.m} / 向量 ${mid16.v}（应为 0/0）；下一次之后 ${end16.m} / ${end16.v}（应为 1/1）`);
+
+// ---- 17. 先读到墓碑、后读到原记录：墓碑处理过之后，迟到的原记录不许再进索引（第二十二轮复核 B1）
+// A 读完 alpha.jsonl（这时还没有目标）就停住；alpha add 目标、beta forget 它，再放行 A：A 读到 beta 的墓碑、处理掉，
+// 但 alpha 里那条它没读到。下一次同步读到 alpha 的那条 —— 原来当新记录插回去，以后一直检索得到。
+// 同一轮再覆盖一种：目标写在 A 列目录时还不存在的文件里（gamma.jsonl）。
+const peekId = (id) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "const m = db.prepare('SELECT count(*) AS n FROM mem WHERE id=?').get(process.argv[2]).n;",
+  "const v = db.prepare('SELECT count(*) AS n FROM vec WHERE id=?').get(process.argv[2]).n;",
+  'db.close(); console.log(JSON.stringify({ m, v }));',
+].join('\n'), path.join(HOME, 'index.sqlite'), id], { cwd: REPO, encoding: 'utf8' }));
+const idOf = (out) => (out.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
+const gate17 = path.join(HOME, 'gate17');
+const a17 = spawn(process.execPath, [CLI, 'recall', '触发建索引己'], {
+  env: { ...env('alpha'), AGENTMEM_FAULT: `read-wait:alpha.jsonl:${gate17}` }, cwd: REPO, stdio: 'ignore',
+});
+const a17done = new Promise((r) => a17.on('exit', r));
+for (let i = 0; i < 600 && !fs.existsSync(`${gate17}.entered`); i++) await sleep(100);
+const entered17 = fs.existsSync(`${gate17}.entered`);
+const id17a = idOf(cli('alpha', ['add', '--title', '迟到的原记录（同一个文件里）', '--text', '墓碑先被处理、原记录后到，也不许复活']));
+const id17g = idOf(cli('gamma', ['add', '--title', '迟到的原记录（新文件里）', '--text', '目标所在的文件在列目录时还不存在']));
+cli('beta', ['forget', id17a, '--reason', '读取顺序测试']);
+cli('beta', ['forget', id17g, '--reason', '读取顺序测试']);
+fs.writeFileSync(gate17, '');
+const code17 = await a17done;
+cli('alpha', ['recall', '触发建索引庚']);
+cli('alpha', ['recall', '触发建索引辛']);
+const r17a = peekId(id17a);
+const r17g = peekId(id17g);
+ok('17 先读到墓碑、后读到原记录（同一个文件里迟到 / 列目录时还不存在的文件）：之后几次同步都不复活',
+  entered17 && code17 === 0 && !!id17a && !!id17g && r17a.m === 0 && r17a.v === 0 && r17g.m === 0 && r17g.v === 0,
+  `A 停在读完 alpha.jsonl=${entered17}、退出码 ${code17}；同一个文件里迟到的：全文 ${r17a.m} / 向量 ${r17a.v}；新文件里的：${r17g.m} / ${r17g.v}（都应为 0）`);
+
+// ---- 18. reindex 删不掉旧索引（Windows 上别的进程正开着它）：要报失败、非零退出，不能说「已重建」（第二十二轮复核 B4）；
+//      放开之后重建成功，重建出来的索引里被忘记的照样没有
+const gate18 = path.join(HOME, 'gate18');
+const holder = spawn(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  "import fs from 'node:fs';",
+  'const db = new Database(process.argv[1]);',
+  "db.prepare('SELECT count(*) AS n FROM mem').get();",
+  "fs.writeFileSync(process.argv[2] + '.entered', '');",
+  'const t = setInterval(() => { if (fs.existsSync(process.argv[2])) { clearInterval(t); db.close(); } }, 50);',
+].join('\n'), path.join(HOME, 'index.sqlite'), gate18], { cwd: REPO, stdio: 'ignore' });
+const holderDone = new Promise((r) => holder.on('exit', r));
+for (let i = 0; i < 300 && !fs.existsSync(`${gate18}.entered`); i++) await sleep(100);
+let out18 = '';
+let code18 = 0;
+try {
+  out18 = execFileSync(process.execPath, [CLI, 'reindex'], { env: env('alpha'), encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+} catch (e) { code18 = e.status; out18 = `${e.stdout || ''}${e.stderr || ''}`; }
+fs.writeFileSync(gate18, '');
+await holderDone;
+const out18b = cli('alpha', ['reindex']);
+const after18 = [id15, id17a, id17g].map(peekId);
+ok('18 reindex 删不掉旧索引：报失败、非零退出；放开后重建成功，被忘记的照样不在重建出来的索引里',
+  code18 !== 0 && !/索引已重建/.test(out18) && /没有重建/.test(out18) && /索引已重建/.test(out18b) && after18.every((x) => x.m === 0 && x.v === 0),
+  `开着时：退出码 ${code18}，${out18.replace(/\s+/g, ' ').slice(0, 90)}；放开后：${out18b.trim()}；三条被忘记的 全文/向量 ${after18.map((x) => `${x.m}/${x.v}`).join('、')}`);
+
+// ---- 19. 有「已忘记」表之前建的旧索引：里面已经有复活的记录。新代码第一次打开时从完整日志补墓碑、把复活的删掉
+execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "db.prepare('DROP TABLE IF EXISTS forgotten').run();",
+  "db.prepare('DROP TABLE IF EXISTS meta').run();",
+  "db.prepare('INSERT INTO mem(id,agent,ts,cwd,type,tags,title,text) VALUES (?,?,?,?,?,?,?,?)').run(process.argv[2], 'alpha', '', '', '', '', '复活的旧记录', '旧索引里已经复活了');",
+  "db.prepare('INSERT OR REPLACE INTO vec(id, v) VALUES (?, ?)').run(process.argv[2], Buffer.alloc(16));",
+  'db.close();',
+].join('\n'), path.join(HOME, 'index.sqlite'), id17a], { cwd: REPO, encoding: 'utf8' });
+const before19 = peekId(id17a);
+cli('alpha', ['recall', '触发建索引壬']);
+const after19 = peekId(id17a);
+ok('19 旧索引里已经复活的记录：新代码第一次打开时按完整日志里的墓碑删掉',
+  before19.m === 1 && before19.v === 1 && after19.m === 0 && after19.v === 0,
+  `打开前 全文/向量 ${before19.m}/${before19.v}（模拟的复活）；打开后 ${after19.m}/${after19.v}（应为 0/0）`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });

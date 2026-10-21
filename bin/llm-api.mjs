@@ -25,20 +25,22 @@ class Fail extends Error {}
 const fail = (msg) => { throw new Fail(msg); };
 
 let key = '';
-// 这次用的密钥可能以几种写法出现在错误响应里：原文、URL 编码（逐字节 %xx，大小写两种）、JSON 的 \uXXXX 转义（大小写两种）。
-// 第二十一轮复核用回环假服务实测：后两种原来原样进了 stderr，能无损还原。
-const keyForms = (k) => {
-  const pct = [...Buffer.from(k, 'utf8')].map((b) => `%${b.toString(16).padStart(2, '0')}`).join('');
-  const u = [...k].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
-  return [...new Set([k, encodeURIComponent(k), pct, pct.toUpperCase(), u, u.replace(/[0-9a-f]{4}/g, (h) => h.toUpperCase())])]
-    .sort((a, b) => b.length - a.length);
-};
-// 抹掉这次用的密钥（各种写法）和任何 Bearer 凭据（密钥太短时不按原文抹，免得把正常文字抹成一片）。
+// 这次用的密钥可能以几种写法出现在错误响应里：原文、URL 编码（逐字节 %xx）、JSON 的 \uXXXX 转义。
+// 按**每个字符**认：每个字符可以是原文、%xx 或 \uXXXX 中任一种，十六进制大小写不限，可以混着来。
+// 第二十一轮复核：编码写法原来原样进了 stderr；第二十二轮复核：原来只枚举整串小写 / 整串大写，
+// 大小写混排、只转义了一部分的照样漏。
+const reEsc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const keyPattern = (k) => new RegExp([...k].map((c) => {
+  const pct = [...Buffer.from(c, 'utf8')].map((b) => `%${b.toString(16).padStart(2, '0')}`).join('');
+  const u = `\\\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
+  return `(?:${reEsc(c)}|${pct}|${u})`;
+}).join(''), 'gi');
+// 抹掉这次用的密钥（各种写法）和任何 Bearer 凭据（带不带引号都算；密钥太短时不按原文抹，免得把正常文字抹成一片）。
 // **必须在截短之前调用**：先截短的话，密钥被截断点切开，剩下的半截就认不出来了（第二十一轮复核实测）。
 const scrub = (t) => {
   let s = String(t);
-  if (key.length >= 8) for (const f of keyForms(key)) s = s.split(f).join('[REDACTED]');
-  return s.replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]');
+  if (key.length >= 8) s = s.replace(keyPattern(key), '[REDACTED]');
+  return s.replace(/Bearer\s+["']?[A-Za-z0-9._~+/=-]+["']?/gi, 'Bearer [REDACTED]');
 };
 
 async function main() {
