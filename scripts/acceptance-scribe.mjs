@@ -207,7 +207,7 @@ function memo(args, agent = 'claude') {
       ...process.env,
       AGENTMEM_HOME: HOME,
       AGENTMEM_AGENT: agent,
-      AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+      AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'),
     },
     encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -364,7 +364,7 @@ ok('13 判定「不值得记」时不重试', calls().length === 1 && countDir('
 const cfgPath = path.join(HOME, 'scribes.json');
 const goodCfg = fs.readFileSync(cfgPath, 'utf8');
 const scribeSpawn = () => spawnSync(process.execPath, [CLI, 'scribe'], {
-  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: path.join(os.homedir(), '.agentmem', 'model-cache') },
+  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache') },
   encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
 const INJECT_MARK = path.join(HOME, 'injected-marker.txt');
@@ -440,7 +440,7 @@ const META_MARK = path.join(HOME, 'meta-marker.txt');
 fs.appendFileSync(CT_FILE, claudeTurn('cmd 元字符的第二道防线', ['Write']), 'utf8');
 resetCalls();
 const r14m = spawnSync(process.execPath, [CLI, 'scribe'], {
-  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: path.join(os.homedir(), '.agentmem', 'model-cache'),
+  env: { ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude', AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'),
     AGENTMEM_RUNNER_EXEC: JSON.stringify({ ...JSON.parse(process.env.AGENTMEM_RUNNER_EXEC), claude: [STUB_CMD14, 'claude', `x&echo.HIT>${META_MARK}`] }) },
   encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
 });
@@ -470,7 +470,7 @@ const pExec = promisify(execFile);
 const oneReview = () => pExec(process.execPath, [CLI, 'review'], {
   env: {
     ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude',
-    AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+    AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'),
   },
   cwd: REPO,
 }).catch(e => e);
@@ -506,7 +506,7 @@ const AUTO = path.join(REPO, 'bin', 'auto.mjs');
 const PEND = path.join(HOME, 'pending');
 const autoEnv = {
   ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: 'claude',
-  AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache',
+  AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'),
 };
 // 直接跑 worker（--worker 跳过「甩到后台」那一步），这样能同步等它跑完。
 const autoWorker = () => execFileSync(process.execPath, [AUTO, '--worker', '--agent', 'claude'],
