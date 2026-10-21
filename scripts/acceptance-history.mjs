@@ -74,8 +74,9 @@ ok('H3 skippable 帧跳过；RLE 块按 1 字节前进', JSON.stringify(texts(h3
 
 // ---- H4 带字典 id 的帧：算得出边界，但解不了 —— 报出来、不当成读过
 const dictFrame = Buffer.concat([MAGIC, Buffer.from([0x21, 0x07, 3]), u24(1 | (3 << 3)), Buffer.from('ab\n')]);
-const h4 = readFrameLines(Buffer.concat([rawFrame('{"a":1}\n'), dictFrame, rawFrame('{"c":3}\n')]));
-ok('H4 带字典 id 的帧报「解不了」，前后的行照常读', h4.unsupported === 1 && h4.gaps.length === 1 && JSON.stringify(texts(h4)) === '["{\\"a\\":1}","{\\"c\\":3}"]',
+// 缺口之后的第一段字节丢到换行为止（行首在解不出来的那一帧里，不知道这一行从哪开始，见 H10）；再往后的行照读
+const h4 = readFrameLines(Buffer.concat([rawFrame('{"a":1}\n'), dictFrame, rawFrame('{"c":3}\n'), rawFrame('{"d":4}\n')]));
+ok('H4 带字典 id 的帧报「解不了」；缺口后的第一行丢掉并报出，再往后照读', h4.unsupported === 1 && h4.gaps.length === 2 && JSON.stringify(texts(h4)) === '["{\\"a\\":1}","{\\"d\\":4}"]',
   `unsupported=${h4.unsupported}；gaps=${h4.gaps.length}；读出 ${JSON.stringify(texts(h4))}`);
 
 // ---- H5 尾帧没写完：停在它的起点，前面的行照读；下一轮从它的起点接着
@@ -108,10 +109,21 @@ ok('H7 帧头坏了：停在它的起点报坏结构，不跳过去猜下一帧'
 const good = withChecksum('{"m":1}\n{"half":');
 const bad = Buffer.from(withChecksum('"x"}\n{"n":2}\n'));
 bad[bad.length - 1] ^= 0xff;
-const h8 = readFrameLines(Buffer.concat([good, bad, rawFrame('{"p":3}\n')]));
-ok('H8 校验和错：这一帧记缺口、往后照读，跨缺口的半行丢掉', h8.gaps.length === 1 && h8.stop.stop === 'end'
-  && JSON.stringify(texts(h8)) === '["{\\"m\\":1}","{\\"p\\":3}"]',
+const h8 = readFrameLines(Buffer.concat([good, bad, rawFrame('{"p":3}\n{"q":4}\n')]));
+ok('H8 校验和错：这一帧记缺口、往后照读；跨缺口的半行和缺口后的第一行都丢掉', h8.gaps.length === 2 && h8.stop.stop === 'end'
+  && JSON.stringify(texts(h8)) === '["{\\"m\\":1}","{\\"q\\":4}"]',
   `gaps=${JSON.stringify(h8.gaps)}；读出 ${JSON.stringify(texts(h8))}`);
+
+// ---- H10 第三稿复核 S4 的反例：A 半行 + B 校验和错 + C 一段能解析的 JSON 后缀到换行 + 一行真的新记录
+//      后缀不能被当成一行（它的行首在 B 里），真的新记录照读，缺口要报出来
+const sA = withChecksum('{"m":1}\n{"type":"tool/call","data":');
+const sB = Buffer.from(withChecksum('{"callId":"real","name":"edit"'));
+sB[sB.length - 1] ^= 0xff;
+const sC = rawFrame('{"callId":"fake","name":"edit","arguments":"{}"}\n{"real":"next"}\n');
+const h10 = readFrameLines(Buffer.concat([sA, sB, sC]));
+ok('H10 缺口之后能解析的 JSON 后缀不当成一行；后面真的记录照读；缺口报出来', !texts(h10).some((t) => t.includes('fake'))
+  && texts(h10).includes('{"real":"next"}') && h10.gaps.length === 2,
+  `读出 ${JSON.stringify(texts(h10))}；gaps ${h10.gaps.length}`);
 
 // ---- H9 多字节字符跨帧、行尾 \r：按字节拼，哈希是去掉 \r 之后的 UTF-8 字节
 const zh = Buffer.from('{"t":"中文"}\r\n');
@@ -120,6 +132,19 @@ const h9 = readFrameLines(Buffer.concat([rawFrame(zh.subarray(0, cutAt)), rawFra
 const want = (await import('node:crypto')).createHash('sha256').update(Buffer.from('{"t":"中文"}')).digest('hex');
 ok('H9 多字节字符跨帧按字节拼；哈希不含行尾 \\r', h9.lines.length === 1 && h9.lines[0].text === '{"t":"中文"}' && h9.lines[0].hash === want,
   `读出 ${JSON.stringify(texts(h9))}；哈希相符=${h9.lines[0] && h9.lines[0].hash === want}`);
+
+// ---- H11 上限（第三稿复核：dsh 原来没有任何上限）：一帧解压后超过上限、一行跨帧超过上限 ——
+//      停在它前面（前面的完整行照读），stop 报 overlong，水位不越过它
+const f11 = rawFrame('{"a":1}\n');
+const h11a = readFrameLines(Buffer.concat([f11, zlib.zstdCompressSync(Buffer.from(`{"big":"${'z'.repeat(3000)}"}\n`)), rawFrame('{"c":3}\n')]), undefined, { maxFrame: 1000 });
+const longLine = `{"long":"${'w'.repeat(120)}"}\n`;
+const h11b = readFrameLines(Buffer.concat([rawFrame(`{"a":1}\n${longLine.slice(0, 50)}`), rawFrame(longLine.slice(50, 100)), rawFrame(`${longLine.slice(100)}{"d":4}\n`)]), undefined, { maxLine: 80 });
+const h11c = readFrameLines(Buffer.concat([rawFrame(`{"a":1}\n${longLine.slice(0, 50)}`), rawFrame(longLine.slice(50, 100)), rawFrame(`${longLine.slice(100)}{"d":4}\n`)]));
+ok('H11 一帧解压超过上限、一行跨帧超过上限：停在它前面，前面的行照读，不越过；不设上限时照常读完',
+  JSON.stringify(texts(h11a)) === '["{\\"a\\":1}"]' && h11a.stop.stop === 'overlong' && h11a.next.frame === f11.length && h11a.next.off === 0
+  && JSON.stringify(texts(h11b)) === '["{\\"a\\":1}"]' && h11b.stop.stop === 'overlong' && h11b.stop.at === 0 && h11b.next.frame === 0 && h11b.next.off === 8
+  && texts(h11c).length === 3,
+  `帧超限：读出 ${JSON.stringify(texts(h11a))}，stop ${h11a.stop.stop}，next ${JSON.stringify(h11a.next)}；行超限：读出 ${JSON.stringify(texts(h11b))}，stop ${h11b.stop.stop}@${h11b.stop.at}，next ${JSON.stringify(h11b.next)}；不设上限读出 ${texts(h11c).length} 行`);
 
 // ---- R 脱敏（lib/redact.mjs）
 const { redact, clip } = await import(pathToFileURL(path.join(REPO, 'lib', 'redact.mjs')).href);
@@ -152,14 +177,27 @@ const SECRETS = [
   'client_secret=SECRETCS',
   'MY_TOKEN="SECRETTOK"',
   '请把端口改成 3001，token=SECRETZH1，然后重启',   // 中文标点挨着键名
+  // 第三稿复核实测漏掉的写法：引号里带空格、命令行空格隔开的值、Digest 头后面的字段
+  'PASSWORD="correct horse SECRET staple"',
+  'password: "correct horse SECRETYAML2 staple"',
+  "db_pass: 'two words SECRETSQ'",
+  'curl --token SECRETCLI1 https://x',
+  'tool --api-key "SECRET CLI2" --verbose',
+  'Authorization: Digest username="a", realm="r", response="SECRETDIGEST"',
 ];
 const leaks = SECRETS.filter((s) => redact(s).includes('SECRET'));
 ok('R1 各类密钥格式都被抹掉', leaks.length === 0,
   `${SECRETS.length} 条样本，没抹干净 ${leaks.length} 条${leaks.length ? `：${leaks.map((s) => JSON.stringify(redact(s)).slice(0, 80)).join(' | ')}` : ''}`);
-const PLAIN = ['author: Alice Zhang', 'passthrough: true', 'SMTP_PASS=**** / PORT=25（别处已经打过码）', 'the token budget is large', 'password reset flow is broken', 'tokenizer: bpe', 'C:\\Users\\a\\secret-notes\\readme.md 打不开'];
+const PLAIN = ['author: Alice Zhang', 'passthrough: true', 'SMTP_PASS=**** / PORT=25（别处已经打过码）', 'the token budget is large', 'password reset flow is broken', 'tokenizer: bpe', 'C:\\Users\\a\\secret-notes\\readme.md 打不开',
+  'run with --password --verbose', 'PASSWORD="****"（别处已经打过码）'];
 const hurt = PLAIN.filter((s) => redact(s) !== s);
 ok('R2 普通文本不被误伤（作者名、passthrough、句子里的 token / password、路径）', hurt.length === 0,
   `${PLAIN.length} 条，被改动 ${hurt.length} 条${hurt.length ? `：${hurt.map((s) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);
+// 1–3 个字符的短值（第三稿复核：原来要求至少 4 个字符，password=abc 原样留着）
+const SHORT = [['password=abc', 'abc'], ['{"password":"abc"}', 'abc'], ['pwd: xy', 'xy'], ["passwd='q1'", 'q1']];
+const shortLeaks = SHORT.filter(([s, v]) => redact(s).includes(v));
+ok('R4 短值也抹（键名正好以敏感词结尾时）', shortLeaks.length === 0,
+  `${SHORT.length} 条，没抹掉 ${shortLeaks.length} 条${shortLeaks.length ? `：${shortLeaks.map(([s]) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);
 // 先脱敏再截短：密钥正好跨在截断点上，截完不能剩下半截
 const edge = `${'x'.repeat(190)} sk-SECRETabcdefghijklmnop 后面还有`;
 const c = clip(edge, 200);

@@ -1,6 +1,7 @@
 // 代码修改历史的扫描与查询（lib/chain.mjs + lib/edits.mjs）：全走真实 CLI，临时 AGENTMEM_HOME，
 // 来源目录用 AGENTMEM_HISTORY_SOURCES 指到临时目录里的合成会话（四家各一份，结构照本机真实记录）。
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -158,7 +159,7 @@ const s4 = memo(['history', '--scan']).out;
 fs.rmSync(CLAUDE);
 const qa2 = q(`${R}\\src\\a.ts`, '--diff');
 ok('C3 同一调用重放到另一个文件：不多记、只记副本位置；原文件没了，--diff 用活着的副本', /新记调用 0 条/.test(s4) && /副本位置 [1-9]/.test(s4)
-  && /port = 3001/.test(qa2) && /另有 1 份副本/.test(qa2), `扫描：${s4.trim()}`);
+  && /port = 3001/.test(qa2) && /另有 1 份内容相同的副本/.test(qa2), `扫描：${s4.trim()}`);
 
 // ---------------------------------------------------------------- C4 副本也被改过 → 内容不可得
 fs.writeFileSync(COPY, fs.readFileSync(COPY, 'utf8').replace('port = 3001', 'port = 3002'));
@@ -191,7 +192,7 @@ fs.appendFileSync(CF, `${JSON.stringify({ kind: 'call', key: 'K-OLD', parser: 0,
   ops: [{ op: 'edit', nested: 0, path: { raw: `${R}\\old.ts`, resolved: `${R}\\old.ts`, flavor: 'win32' }, moveTo: null }], src: { file: BIG, at: 0, hash: 'x' } })}\n`);
 const before6 = q(`${R}\\old.ts`);
 const m6 = JSON.parse(fs.readFileSync(path.join(HOME, 'chainmark.json'), 'utf8'));
-m6.files[BIG].parser = 0;
+m6.parser = 0;   // 模拟换了新版本的解析器：水位里记的解析器版本对不上 → 马上开一遍全量重扫，做完才盖
 fs.writeFileSync(path.join(HOME, 'chainmark.json'), JSON.stringify(m6));
 memo(['history', '--scan']);
 const after6 = q(`${R}\\old.ts`);
@@ -226,6 +227,253 @@ const g = fs.readFileSync(path.join(HOME, 'chain', 'kimi.jsonl'), 'utf8').split(
 memo(['history', '--redact', g.id]);
 const qg2 = q(`${R}\\g.ts`);
 ok('C10 --redact：那一条的上下文摘要被清掉', /\[已清除\]/.test(qg2) && !qg2.includes('改一下 g.ts'), qg2.split('\n')[2] || '');
+
+// ================================================================ 第三稿复核的反例（S1–S7 及一般项）
+// 每个用例自己一套来源目录和库：互不干扰
+const box = (name) => {
+  const base = path.join(T, `box-${name}`);
+  const src = { claude: path.join(base, 'claude'), codex: path.join(base, 'codex'), dsh: path.join(base, 'dsh'), kimi: path.join(base, 'kimi') };
+  for (const d of Object.values(src)) fs.mkdirSync(d, { recursive: true });
+  const env = { AGENTMEM_HOME: path.join(base, 'home'), AGENTMEM_HISTORY_SOURCES: JSON.stringify(Object.fromEntries(Object.entries(src).map(([k, v]) => [k, [v]]))) };
+  const run = (args, extra = {}) => memo(args, { ...env, ...extra });
+  const mark = () => JSON.parse(fs.readFileSync(path.join(env.AGENTMEM_HOME, 'chainmark.json'), 'utf8'));
+  const setMark = (fn) => { const m = mark(); fn(m); fs.writeFileSync(path.join(env.AGENTMEM_HOME, 'chainmark.json'), JSON.stringify(m)); };
+  return { base, src, env, run, mark, setMark };
+};
+const editCall = (sid, id, file, extra = {}) => ({ type: 'assistant', sessionId: sid, uuid: `a-${id}`, timestamp: ts(5), cwd: R,
+  message: { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Edit', input: { file_path: file, old_string: 'a', new_string: 'b', ...extra } }] } });
+const humanSay = (sid, text, m = 1) => ({ type: 'user', sessionId: sid, uuid: `u-${m}-${sid}`, timestamp: ts(m), cwd: R, origin: { kind: 'human' }, message: { role: 'user', content: text } });
+
+// ---- C11（S5）8 字节的残尾 + 一个正常文件 + 到期的全量重扫：不在残尾上原地打转，全量重扫照样做完
+{
+  const b = box('s5');
+  fs.writeFileSync(path.join(b.src.claude, 'a-torn.jsonl'), `${jl([humanSay('T1', '第一条')])}{"type":`);
+  fs.writeFileSync(path.join(b.src.claude, 'b-ok.jsonl'), jl([humanSay('T2', '正常'), editCall('T2', 'tu-s5', `${R}\\s5.ts`)]));
+  b.run(['history', '--scan']);
+  b.setMark((m) => { m.fullAt = 1; });
+  const times = [];
+  for (let i = 0; i < 3; i++) { const t0 = Date.now(); b.run(['history', '--scan'], { AGENTMEM_HISTORY_BUDGET_MS: '4000' }); times.push(Date.now() - t0); }
+  const m = b.mark();
+  ok('C11（S5）残尾不让扫描原地打转（每轮远低于 4 秒预算）；到期的全量重扫照样做完', times.every((t) => t < 3000) && !m.full && m.lastFull && m.lastFull.at > 0,
+    `三轮耗时 ${times.join(' / ')} ms；全量重扫${m.full ? '还没做完' : '已做完'}`);
+}
+
+// ---- C12（S2）同一个调用在 A、B 两个文件里：A 被改写、不再有它，B 还在 —— 全量重扫之后不能被盖掉；两个都没了才盖
+{
+  const b = box('s2');
+  const rec = jl([humanSay('S2S', '改 copy.ts'), editCall('S2S', 'tu-copy', `${R}\\copy.ts`)]);
+  fs.writeFileSync(path.join(b.src.claude, 'a.jsonl'), rec);
+  fs.writeFileSync(path.join(b.src.claude, 'b.jsonl'), rec);
+  b.run(['history', '--scan']);
+  fs.writeFileSync(path.join(b.src.claude, 'a.jsonl'), jl([humanSay('S2S', '别的事', 9)]));   // A 改写：调用没了
+  b.setMark((m) => { m.parser = 0; });                                                    // 再叠上一次解析器升级
+  b.run(['history', '--scan']);
+  const still = /copy\.ts/.test(b.run(['history', `${R}\\copy.ts`]).out);
+  fs.writeFileSync(path.join(b.src.claude, 'b.jsonl'), jl([humanSay('S2S', '也没了', 10)]));
+  b.setMark((m) => { m.fullAt = 1; });
+  b.run(['history', '--scan']);
+  const gone = /没有记录/.test(b.run(['history', `${R}\\copy.ts`]).out);
+  // C12b：来源文件被删了（不是改写）：方案 A 接受「原会话删除后只剩索引」—— 全量重扫不能把它盖掉
+  fs.writeFileSync(path.join(b.src.claude, 'd.jsonl'), jl([humanSay('S2D', '改 kept.ts'), editCall('S2D', 'tu-kept', `${R}\\kept.ts`)]));
+  b.run(['history', '--scan']);
+  fs.rmSync(path.join(b.src.claude, 'd.jsonl'));
+  b.setMark((m) => { m.fullAt = 1; });
+  b.run(['history', '--scan']);
+  const kept = /kept\.ts/.test(b.run(['history', `${R}\\kept.ts`]).out);
+  ok('C12（S2）还有一个来源里有它：全量重扫后不盖；所有来源都没了才盖；来源文件被删的不盖（只剩索引）', still && gone && kept,
+    `B 还在时查得到=${still}；都没了之后查不到=${gone}；来源删了之后照样查得到=${kept}`);
+}
+
+// ---- C13（S1）同一个调用在原地被改写（中间等长改写，路径 aa.ts → bb.ts）：全量重扫之后显示新版本，并报「有几个版本」
+{
+  const b = box('s1');
+  const pad = (i) => humanSay('S1S', 'x'.repeat(2000), i);
+  const lines = [pad(1), pad(2), pad(3), editCall('S1S', 'tu-rw', `${R}\\aa.ts`), pad(4), pad(5), pad(6)].map((r) => JSON.stringify(r));
+  const F = path.join(b.src.claude, 'rw.jsonl');
+  fs.writeFileSync(F, `${lines.join('\n')}\n`);
+  b.run(['history', '--scan']);
+  lines[3] = lines[3].replace('aa.ts', 'bb.ts');
+  fs.writeFileSync(F, `${lines.join('\n')}\n`);
+  b.run(['history', '--scan']);
+  const before = b.run(['history', `${R}\\bb.ts`]).out;
+  b.setMark((m) => { m.fullAt = 1; });
+  b.run(['history', '--scan']);
+  const qb = b.run(['history', `${R}\\bb.ts`]).out;
+  const qa = b.run(['history', `${R}\\aa.ts`]).out;
+  ok('C13（S1）原地改写：增量看不见（已知边界），全量重扫后显示新版本、旧路径不再算它，并报出有 2 个版本', /没有记录/.test(before)
+    && /bb\.ts/.test(qb) && /2 个不同版本/.test(qb) && /没有记录/.test(qa), `改写后增量：${before.trim().split('\n')[0]}；全量后：${qb.split('\n')[0]}`);
+}
+
+// ---- C14（S7）同一个调用 id、两个文件内容不一样：报冲突；原文件挪走后，查旧路径不能拿另一份内容来显示
+{
+  const b = box('s7');
+  fs.writeFileSync(path.join(b.src.claude, 'p.jsonl'), jl([editCall('S7S', 'tu-same', `${R}\\old-file.ts`, { new_string: 'ORIGINAL_CONTENT' })]));
+  b.run(['history', '--scan']);
+  fs.writeFileSync(path.join(b.src.claude, 'q.jsonl'), jl([editCall('S7S', 'tu-same', `${R}\\new-file.ts`, { new_string: 'DIFFERENT_CONTENT' })]));
+  b.run(['history', '--scan']);
+  const qn = b.run(['history', `${R}\\new-file.ts`]).out;
+  fs.renameSync(path.join(b.src.claude, 'p.jsonl'), path.join(b.base, 'p-moved.jsonl'));
+  const qo = b.run(['history', `${R}\\old-file.ts`, '--diff']).out;
+  // 最新版本自己的来源也没了，另一处只剩旧版本的副本：回源只认同一版本的副本，说不可得，不拿旧版本的内容来顶
+  fs.writeFileSync(path.join(b.src.claude, 'p2.jsonl'), jl([editCall('S7S', 'tu-same', `${R}\\old-file.ts`, { new_string: 'ORIGINAL_CONTENT' })]));
+  b.run(['history', '--scan']);
+  fs.rmSync(path.join(b.src.claude, 'q.jsonl'));
+  const qd = b.run(['history', `${R}\\new-file.ts`, '--diff']).out;
+  ok('C14（S7）不同内容的「副本」：报出有 2 个版本；查旧路径不拿另一份内容来显示；最新版本的来源没了，也不拿旧版本的副本来顶',
+    /2 个不同版本/.test(qn) && !qo.includes('DIFFERENT_CONTENT') && /内容已不可得/.test(qd) && !qd.includes('ORIGINAL_CONTENT'),
+    `新路径：${qn.split('\n')[0]}；旧路径：${qo.trim().split('\n')[0]}；来源没了：${(qd.split('\n').find((l) => /不可得|CONTENT/.test(l)) || '').trim()}`);
+}
+
+// ---- C15（S3）dsh 嵌套 fork：种子里有两条继承标记（父会话自己 fork 时那条、子会话这条），中间夹着父会话的调用 —— 只记子会话自己的
+{
+  const b = box('s3');
+  fs.mkdirSync(path.join(b.src.dsh, 'p', 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(b.src.dsh, 'p', 'nested', 'session.v3.jsonl.zstd'), zst([
+    { type: 'session', version: 3, id: 'session-nested', createdAt: 1, cwd: R, isSeeded: true, delegationDepth: 2, parentSession: 'session-mid' },
+    ev(0, 'user/message', { content: [{ type: 'text', text: '祖父会话的请求' }], source: { kind: 'user' } }),
+    ev(1, 'session/end-seed', { inherited: true }),
+    ev(2, 'tool/call', { callId: 'mid1', name: 'edit', arguments: JSON.stringify({ file_path: `${R}\\inherited-parent.ts`, old_string: 'a', new_string: 'b' }) }),
+    ev(3, 'tool/result', { message: { source: { kind: 'tool', callId: 'mid1' }, content: [{ type: 'tool-result', toolCallId: 'mid1', isError: false }] } }),
+    ev(4, 'session/end-seed', { inherited: true }),
+    ev(5, 'tool/call', { callId: 'own1', name: 'write', arguments: JSON.stringify({ file_path: `${R}\\own-child.ts`, content: 'x' }) }),
+    ev(6, 'tool/result', { message: { source: { kind: 'tool', callId: 'own1' }, content: [{ type: 'tool-result', toolCallId: 'own1', isError: false }] } }),
+  ]));
+  b.run(['history', '--scan']);
+  const qi = b.run(['history', `${R}\\inherited-parent.ts`]).out;
+  const qo = b.run(['history', `${R}\\own-child.ts`]).out;
+  ok('C15（S3）嵌套 fork：按最后一条继承标记切，父会话的调用不记到子会话', /没有记录/.test(qi) && /own-child\.ts/.test(qo), `父会话的：${qi.trim()}；子会话的：${qo.split('\n')[1] || ''}`);
+}
+
+// ---- C16（S6）--redact：调用的上下文是恢复摘要、「再往前的请求」里有那段话 —— 清掉之后查询、水位、后来的调用、重扫都不再出现
+{
+  const b = box('s6');
+  const F = path.join(b.src.claude, 'rd.jsonl');
+  fs.writeFileSync(F, jl([
+    humanSay('S6S', '请改 r1.ts，顺便记一下 ZZTOPSECRET42'),
+    editCall('S6S', 'tu-r1', `${R}\\r1.ts`),
+    { type: 'user', sessionId: 'S6S', uuid: 'u-sum', timestamp: ts(6), cwd: R, isCompactSummary: true, message: { role: 'user', content: '恢复摘要' } },
+    editCall('S6S', 'tu-r2', `${R}\\r2.ts`),
+  ]));
+  b.run(['history', '--scan']);
+  const id2 = (b.run(['history', `${R}\\r2.ts`]).out.match(/id ([0-9a-f]{12})/) || [])[1];
+  b.run(['history', '--redact', id2 || 'none']);
+  fs.appendFileSync(F, jl([editCall('S6S', 'tu-r3', `${R}\\r3.ts`)]));   // 后来的调用：水位里还带着那段请求
+  b.run(['history', '--scan']);
+  // 再来一次升级重扫：已有的行改成旧解析器写的，新解析器重扫时每次调用都重新产出、从原会话重新读到那段话
+  const CF6 = path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl');
+  const rows6 = fs.readFileSync(CF6, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    .map((r) => (r.kind === 'call' ? { ...r, parser: 0, id: `old-${r.id}` } : r));
+  fs.writeFileSync(CF6, `${rows6.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  b.setMark((m) => { m.parser = 0; });
+  b.run(['history', '--scan']);
+  const outs = ['r1.ts', 'r2.ts', 'r3.ts'].map((f) => b.run(['history', `${R}\\${f}`]).out).join('\n');
+  const chainText = fs.readFileSync(path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl'), 'utf8') + fs.readFileSync(path.join(b.env.AGENTMEM_HOME, 'chainmark.json'), 'utf8');
+  ok('C16（S6）--redact 之后：三次调用的查询、chain、水位里都不再有那段话；后来的调用、升级重扫也不把它带回来', !!id2 && !outs.includes('ZZTOPSECRET42')
+    && !chainText.includes('ZZTOPSECRET42') && /\[已清除\]/.test(outs), `id ${id2}；查询里还有=${outs.includes('ZZTOPSECRET42')}；chain/水位里还有=${chainText.includes('ZZTOPSECRET42')}`);
+}
+
+// ---- C19 全量重扫要能做完：一个永远等不到种子标记的 dsh 会话（fork 时进程死了）不能让 fullComplete() 永远为假
+{
+  const b = box('wait');
+  fs.mkdirSync(path.join(b.src.dsh, 'p', 'waiting'), { recursive: true });
+  fs.writeFileSync(path.join(b.src.dsh, 'p', 'waiting', 'session.v3.jsonl.zstd'), zst([
+    { type: 'session', version: 3, id: 'session-waiting', createdAt: 1, cwd: R, isSeeded: true, delegationDepth: 1, parentSession: 'p0' },
+    ev(0, 'user/message', { content: [{ type: 'text', text: '父会话的请求' }], source: { kind: 'user' } }),
+  ]));
+  fs.writeFileSync(path.join(b.src.claude, 'w.jsonl'), jl([editCall('WS', 'tu-w', `${R}\\w.ts`)]));
+  b.run(['history', '--scan']);
+  b.setMark((m) => { m.fullAt = 1; });   // 让下一轮开一遍全量重扫
+  b.run(['history', '--scan']);
+  b.run(['history', '--scan']);
+  const pr = b.run(['history', '--probe']).out;
+  ok('C19 等不到种子标记的 dsh 会话不卡住全量重扫：几轮之后这一遍做完', /最近一次完整的全量重扫：\d/.test(pr) && !/当前有一遍正在进行/.test(pr),
+    pr.split('\n').filter((l) => /全量重扫/.test(l)).join(' | '));
+}
+// ---- C20 --probe 的粗规则：同一条调用在会话里写了好几遍、codex 的 event_msg 镜像、工具输出里的 apply_patch 字样都不算漏记；
+//      真从索引里删掉一次调用，还是报得出来
+{
+  const b = box('probe');
+  const dup = editCall('PB', 'tu-dup', `${R}\\dup.ts`);
+  fs.writeFileSync(path.join(b.src.claude, 'dup.jsonl'), jl([dup, dup, editCall('PB', 'tu-two', `${R}\\two.ts`)]));
+  const CX = path.join(b.src.codex, 'rollout-2026-10-20T00-00-00-01ffffff-0000-7000-8000-000000000002.jsonl');
+  const patch = '*** Begin Patch\n*** Add File: p.ts\n+x\n*** End Patch';
+  fs.writeFileSync(CX, jl([
+    { timestamp: ts(1), type: 'session_meta', payload: { id: '01ffffff-0000-7000-8000-000000000002', cwd: R, source: 'exec' } },
+    { timestamp: ts(2), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'pb1', name: 'apply_patch', input: patch } },
+    { timestamp: ts(2), type: 'event_msg', payload: { type: 'item_completed', item: { type: 'custom_tool_call', call_id: 'pb1', name: 'apply_patch', input: patch } } },
+    { timestamp: ts(3), type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'pb2', output: 'lib/edits.mjs: tools.apply_patch( 和 "name":"apply_patch" 都只是源码里的字' } },
+  ]));
+  b.run(['history', '--scan']);
+  const pr1 = b.run(['history', '--probe']).out;
+  // 从索引里删掉 tu-two 这一次调用，模拟漏记
+  const CF = path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl');
+  fs.writeFileSync(CF, fs.readFileSync(CF, 'utf8').split('\n').filter((l) => !l.includes('"call":"tu-two"')).join('\n'));
+  const pr2 = b.run(['history', '--probe']).out;
+  ok('C20 --probe 不把重复写的同一次调用、event_msg 镜像、输出里的字样当漏记；真漏了一次照样报出', !/候选多于索引/.test(pr1) && /dup\.jsonl：原始行里 2 处候选，索引里 1 次调用/.test(pr2),
+    `删之前：${pr1.split('\n').filter((l) => /^(claude|codex)/.test(l)).join(' | ')}；删之后：${pr2.split('\n').filter((l) => /dup\.jsonl/.test(l)).join(' | ')}`);
+}
+
+// 和 lib/chain.mjs 同一套拼接和哈希（只给 C18 构造「旧版本写的行」用）
+const lpT = (...xs) => xs.map((x) => { const s = typeof x === 'string' ? x : JSON.stringify(x ?? null); return `${Buffer.byteLength(s)}:${s}`; }).join('|');
+const shaT = (s) => crypto.createHash('sha256').update(s).digest('hex');
+// ---- C18 结果的重新解释：旧解析器把一个结果判成成功（合成的旧行），新解析器重扫判成失败 —— 新的要能记下来、查询取版本高的
+{
+  const b = box('status');
+  const F = path.join(b.src.claude, 'st.jsonl');
+  fs.writeFileSync(F, jl([editCall('STS', 'tu-st', `${R}\\st.ts`),
+    { type: 'user', sessionId: 'STS', uuid: 'u-res', timestamp: ts(7), cwd: R, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-st', is_error: true }] } }]));
+  b.run(['history', '--scan']);
+  // 把它的结果改写成「旧解析器判的成功」：模拟旧版判错了
+  const CF2 = path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl');
+  const rows = fs.readFileSync(CF2, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    // 旧解析器写的行：call 的 id 按旧版本算；status 的 id 按 2096382 那一版的算法（不含解析器版本）算 ——
+    // 新代码的 status id 含解析器版本，才不会把新版本的重新解释当成「已经记过」丢掉
+    .map((r) => (r.kind === 'status' ? { ...r, parser: 0, status: 'ok', id: shaT(lpT(r.key, r.resultHash)) } : r.kind === 'call' ? { ...r, parser: 0, id: `old-${r.id}` } : r));
+  fs.writeFileSync(CF2, `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+  const before = b.run(['history', `${R}\\st.ts`]).out;
+  b.setMark((m) => { m.parser = 0; });
+  b.run(['history', '--scan']);
+  const after = b.run(['history', `${R}\\st.ts`]).out;
+  ok('C18 新解析器重新解释同一个结果（旧版判成功、新版判失败）：新的记下来，查询显示新的', /工具报告成功/.test(before) && /工具报告失败/.test(after),
+    `升级前：${before.split('\n')[0]}；升级后：${after.split('\n')[0]}`);
+}
+
+// ---- C17 一般项：posix 路径查得到；--grep 能搜到「再往前的请求」；超过上限的行停住并在 --probe 里报出；exec 的 --diff 只显示补丁
+{
+  const b = box('misc');
+  fs.writeFileSync(path.join(b.src.claude, 'posix.jsonl'), jl([
+    humanSay('PX', '迁移脚本那件事'),
+    { type: 'user', sessionId: 'PX', uuid: 'u-n', timestamp: ts(2), cwd: '/srv/app', origin: { kind: 'task-notification' }, message: { role: 'user', content: '<task-notification>完成</task-notification>' } },
+    { ...editCall('PX', 'tu-px', '/srv/app/x.ts'), cwd: '/srv/app' },
+  ]));
+  const long = JSON.stringify(humanSay('LG', 'y'.repeat(3000)));
+  fs.writeFileSync(path.join(b.src.claude, 'long.jsonl'), `${long}\n${JSON.stringify(editCall('LG', 'tu-after-long', `${R}\\after-long.ts`))}\n`);
+  const CX = path.join(b.src.codex, 'rollout-2026-10-20T00-00-00-01eeeeee-0000-7000-8000-000000000001.jsonl');
+  fs.writeFileSync(CX, jl([
+    { timestamp: ts(1), type: 'session_meta', payload: { id: '01eeeeee-0000-7000-8000-000000000001', cwd: R, source: 'exec' } },
+    { timestamp: ts(2), type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'cx2', name: 'exec',
+      input: 'await tools.apply_patch("*** Begin Patch\\n*** Add File: first.ts\\n+FIRST_CONTENT\\n*** End Patch");\nawait tools.apply_patch("*** Begin Patch\\n*** Add File: second.ts\\n+SECOND_CONTENT\\n*** End Patch");' } },
+  ]));
+  // dsh 那边同样有单行上限（原来没有）：超长的一行停住，它后面的调用这一轮不记，--probe 按文件报出
+  fs.mkdirSync(path.join(b.src.dsh, 'p', 'long'), { recursive: true });
+  fs.writeFileSync(path.join(b.src.dsh, 'p', 'long', 'session.v3.jsonl.zstd'), zst([
+    { type: 'session', version: 3, id: 'session-long', createdAt: 1, cwd: R, isSeeded: false },
+    ev(0, 'user/message', { content: [{ type: 'text', text: 'v'.repeat(3000) }], source: { kind: 'user' } }),
+    ev(1, 'tool/call', { callId: 'lg1', name: 'write', arguments: JSON.stringify({ file_path: `${R}\\after-dsh-long.ts`, content: 'x' }) }),
+  ]));
+  b.run(['history', '--scan'], { AGENTMEM_HISTORY_MAX_LINE: '2000' });
+  const qdl = b.run(['history', `${R}\\after-dsh-long.ts`]).out;
+  const qp = b.run(['history', '/srv/app/x.ts']).out;
+  const qg = b.run(['history', `${R}\\`, '--grep', '迁移脚本']).out + b.run(['history', '/srv/app/', '--grep', '迁移脚本']).out;
+  const ql = b.run(['history', `${R}\\after-long.ts`]).out;
+  const pr = b.run(['history', '--probe']).out;
+  const qd = b.run(['history', `${R}\\second.ts`, '--diff']).out;
+  ok('C17 posix 路径查得到；--grep 搜得到再往前的请求；超长行停住、--probe 报出；exec 的 --diff 只显示那几段补丁，不显示整段 JavaScript',
+    /x\.ts/.test(qp) && /迁移脚本/.test(qg) && /没有记录/.test(ql) && /超过上限/.test(pr)
+    && /没有记录/.test(qdl) && /session\.v3\.jsonl\.zstd：第 \d+ 字节起的一行超过上限/.test(pr)
+    && /第 2 段补丁/.test(qd) && /SECOND_CONTENT/.test(qd) && !qd.includes('tools.apply_patch'),
+    `posix：${qp.split('\n')[0]}；超长：${ql.trim()}；diff：${qd.split('\n').slice(0, 2).join(' | ')}`);
+}
 
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (process.env.KEEP) console.log(T); else fs.rmSync(T, { recursive: true, force: true });
