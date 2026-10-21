@@ -56,6 +56,12 @@ const MIN_PROMPT_CHARS = 12;   // 「好」「继续」「对」这类不查
 const MAX_INJECT = 2;
 const MAX_HANDOFF = 2;          // 交接点最多附几条（来自不同会话）
 const MARK_TTL_MS = 7 * 24 * 3600 * 1000;
+// 整个 hook 的时间预算：宿主给的上限 claude 10 秒、codex 15 秒，超时直接杀掉、什么也不注入。
+// 原来先做经验召回（最多等 60 秒）再查交接点（20 秒），经验那步慢一点，交接点就永远轮不到（交接点复核第二稿 G）。
+// 现在先查交接点（只读全文表、不加载模型，很快），经验召回用剩下的时间。
+const BUDGET_MS = Number(process.env.AGENTMEM_HOOK_BUDGET_MS) > 0 ? Number(process.env.AGENTMEM_HOOK_BUDGET_MS) : 8000;
+const T0 = Date.now();
+const left = () => Math.max(0, BUDGET_MS - (Date.now() - T0));
 
 const quit = () => process.exit(0);   // 永远 0：见文件头第 3 条
 
@@ -121,13 +127,26 @@ try {
     } catch { return false; }   // 已存在 = 本会话做过了
   };
 
+  let handoffs = [];
+  // 交接点：当前仓库最近 14 天、来自不同会话的最新 MAX_HANDOFF 条。只读事实表、不加载 e5 模型，很快。
+  if (wantHandoff && claim('handoff-')) {
+    try {
+      const cwd = String(hook.cwd || process.cwd());
+      const since = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString();
+      // --distinct-session：CLI 先按（agent、会话）去重再截条数（原来这里先取 20 条再去重，前 20 条同一个会话时第二个会话就丢了）
+      const fo = execFileSync(process.execPath, [CLI, 'recall', '--facts', '--repo', cwd, '--since', since, '--limit', String(MAX_HANDOFF), '--distinct-session', '--json'], {
+        env: { ...process.env, AGENTMEM_AGENT: AGENT }, encoding: 'utf8', timeout: Math.max(1, Math.min(3000, left() - 300)), stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      handoffs = JSON.parse(fo.trim().split('\n').pop() || '[]').slice(0, MAX_HANDOFF);
+    } catch { handoffs = []; }
+  }
   let rows = [];
   if (wantMemory && claim('')) {
     try {
       const out = execFileSync(process.execPath, [CLI, 'recall', prompt, '--limit', '5', '--json'], {
         env: { ...process.env, AGENTMEM_AGENT: AGENT },
         encoding: 'utf8',
-        timeout: 60000,
+        timeout: Math.max(1, left() - 300),   // 用剩下的预算（见 BUDGET_MS）
         maxBuffer: 8 * 1024 * 1024,
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -139,25 +158,6 @@ try {
     } catch { rows = []; }   // 经验召回失败不能连带交接点
   }
 
-  // 交接点：当前仓库最近 14 天、来自不同会话的最新 MAX_HANDOFF 条。只读事实表、不加载 e5 模型，很快。
-  let handoffs = [];
-  if (wantHandoff && claim('handoff-')) {
-    try {
-      const cwd = String(hook.cwd || process.cwd());
-      const since = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString();
-      const fo = execFileSync(process.execPath, [CLI, 'recall', '--facts', '--repo', cwd, '--since', since, '--limit', '20', '--json'], {
-        env: { ...process.env, AGENTMEM_AGENT: AGENT }, encoding: 'utf8', timeout: 20000, stdio: ['pipe', 'pipe', 'pipe'],
-      });
-      const seen = new Set();
-      for (const h of JSON.parse(fo.trim().split('\n').pop() || '[]')) {
-        const k = h.session || h.id;
-        if (seen.has(k)) continue;
-        seen.add(k);
-        handoffs.push(h);
-        if (handoffs.length >= MAX_HANDOFF) break;
-      }
-    } catch { handoffs = []; }
-  }
   if (!rows.length && !handoffs.length) quit();
 
   const body = rows.map((r) => {

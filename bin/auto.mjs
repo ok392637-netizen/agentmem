@@ -235,6 +235,22 @@ for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['handoff'
   }
 }
 
+// 交接点的到期计时器：还有没停够 2 小时的会话，就起一个（已经有一个在跑它会自己让路），到点回来写交接点。
+// 计时器自己起的 auto 不再起：它跑完会接着看下一个到期的（见 bin/handoff-timer.mjs）
+if (VIA !== 'timer') {
+  try {
+    const { nextDue } = await import('../lib/handoff.mjs');
+    const due = nextDue(ROOT);
+    if (due !== null) {
+      const timer = spawn(process.execPath, [path.join(import.meta.dirname, 'handoff-timer.mjs'), '--home', ROOT], {
+        detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
+      });
+      timer.unref();
+      log(`[timer] 最早 ${new Date(due).toISOString().replace('T', ' ').slice(0, 19)} 有会话停够 2 小时，已起计时器`);
+    }
+  } catch (e) { log(`[timer] 起不了计时器：${String(e && e.message).split('\n')[0]}`); }
+}
+
 // 日志超过 1MB 就截掉前半，避免无人看管地长成几百兆。
 try {
   const st = fs.statSync(LOG);

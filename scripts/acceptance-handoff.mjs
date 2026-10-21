@@ -1,6 +1,8 @@
 // 仓库交接点（lib/handoff.mjs + review 里 kind=handoff 那一路 + memo recall --facts + recall-hook）的验收。
 // 真实 CLI + 临时 AGENTMEM_HOME + 桩模型；修改历史的来源指到临时目录（文件清单从那里的索引来）。
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,15 +32,18 @@ const kind = input.includes('【待审交接点】') ? 'handoff-review' : input.
 fs.appendFileSync(${JSON.stringify(CALLS)}, who + ' ' + kind + '\\n');
 fs.appendFileSync(${JSON.stringify(HOME)} + '/all-' + kind + '.txt', input + '\\n=====\\n', 'utf8');
 if (kind === 'handoff' && mode === 'crash-handoff') { process.stderr.write('交接那次炸了\\n'); process.exit(1); }
+if (kind === 'handoff') fs.appendFileSync(${JSON.stringify(HOME)} + '/handoff-times.txt', Date.now() + '\\n');
 const w = input.split('【会话片段】').pop() || '';
 const ask = ((input.split('【这一段的第一条请求】')[1] || '').split('【')[0] || '').trim().slice(0, 30);
 if (kind === 'handoff') {
   if (mode === 'skip') { process.stdout.write(JSON.stringify({ skip: true }) + '\\n'); process.exit(0); }
+  if (mode === 'stuck') { process.stdout.write(JSON.stringify({ done: '', open: '迁移脚本在生产库上跑不过，卡在外键约束', next: '先在副本库上复现', quotes: [w.trim().slice(0, 40)] }) + '\\n'); process.exit(0); }
   process.stdout.write('想一想……\\n' + JSON.stringify({
     done: '本段处理了「' + ask + '」，改动已落盘、验收已重跑。', open: '边界情况还没测', next: '补边界情况的测试',
     quotes: mode === 'fake' ? ['这句话原文里根本没有，是编出来充当证据的一句话。'] : [w.trim().slice(0, 40)],
   }) + '\\n');
 } else if (kind === 'handoff-review') {
+  if (mode === 'badverdict') { process.stdout.write('{}\\n'); process.exit(0); }
   process.stdout.write(JSON.stringify({ accept: mode !== 'reject', reason: mode === 'reject' ? '已做里写了摘段里没有的结论' : '忠实' }) + '\\n');
 } else if (kind === 'review') {
   process.stdout.write(JSON.stringify({ accept: true, reason: 'ok' }) + '\\n');
@@ -130,7 +135,10 @@ fs.appendFileSync(CF, claudeTurn('HS1', '小问题', null, { long: false }));
 age(CF, 3);
 reset();
 const h5 = memo(['handoff', '--scan']);
-ok('H5 新内容太短：不写、不叫模型、水位不动', ho().length === 1 && calls().length === 0 && mark().files[CF].end === end5 && /太短还在等的 1 段/.test(h5.out), h5.out.trim());
+// 太短的这个样子看过了：计时器不能对着它反复回来（--due 不再算它）
+const due5 = memo(['handoff', '--due']).out;
+ok('H5 新内容太短：不写、不叫模型、水位不动；这个样子看过了，不再算到期', ho().length === 1 && calls().length === 0 && mark().files[CF].end === end5 && /太短还在等的 1 段/.test(h5.out)
+  && /没有等着到期的会话/.test(due5), `${h5.out.trim()}；--due ${due5.trim()}`);
 
 // ---- H6 --now：不等两小时
 fs.appendFileSync(CF, claudeTurn('HS1', '修复日志乱码', 'c.ts'));
@@ -243,7 +251,7 @@ const f13 = fs.readFileSync(path.join(HOME, 'facts', 'claude.jsonl'), 'utf8');
 ok('H13 审核：claude 的交接点交给 codex 审，通过的进 facts/；审核时看原文、进库时脱敏；recall --facts 三栏 + 动过的文件 + 覆盖情况',
   calls().includes('codex handoff-review') && factsOf('claude').length === 1 && !f13.includes('SECRETHO2') && /\[REDACTED\]/.test(f13)
   && fs.readFileSync(path.join(HOME, 'all-handoff-review.txt'), 'utf8').includes('SECRETHO2')
-  && /已做：.*修复缓存雪崩/.test(q13) && /没做完：/.test(q13) && /下一步：/.test(q13) && /动过：.*h\.ts（edit，成功）/.test(q13) && /起才有/.test(q13),
+  && /已做：.*修复缓存雪崩/.test(q13) && /没做完：/.test(q13) && /下一步：/.test(q13) && /动过：.*h\.ts（edit，成功）/.test(q13) && /采集从 .* 起启用/.test(q13) && /全库另有 0 条交接点在等审核/.test(q13),
   `调用 ${JSON.stringify(calls())}；查询：${q13.split('\n').slice(0, 3).join(' | ')}`);
 
 // ---- H13b 写进 facts/ 之后、删候选之前被杀：下一轮认出已有结论、只清理，不重复写
@@ -283,6 +291,249 @@ const q16 = memo(['recall', '--facts', '--repo', PROJ]).out;
 const k4 = hook({ prompt: '上次做到哪了', session_id: 'hook-s3', cwd: PROJ });
 ok('H16 forget 之后：recall --facts 查不到、hook 也不附', !/修复缓存雪崩/.test(q16) && !/修复缓存雪崩/.test(k4), q16.split('\n')[0]);
 
+// ======================================================================== 交接点复核第二稿之后补的
+const runTimer = (extra = {}) => new Promise((resolve) => {
+  const t0 = Date.now();
+  const p = spawn(process.execPath, [path.join(REPO, 'bin', 'handoff-timer.mjs'), '--home', HOME], {
+    env: { ...ENV, AGENTMEM_TIMER_POLL_MS: '300', AGENTMEM_TIMER_GAP_MS: '500', ...extra }, stdio: 'ignore',
+  });
+  const kill = setTimeout(() => p.kill(), 180000);
+  p.on('exit', (code) => { clearTimeout(kill); resolve({ code, ms: Date.now() - t0 }); });
+});
+const almostDue = (f, secs) => { const t = new Date(Date.now() - 2 * 3600 * 1000 + secs * 1000); fs.utimesSync(f, t, t); };
+const autoLog = () => { try { return fs.readFileSync(path.join(HOME, 'auto.log'), 'utf8'); } catch { return ''; } };
+
+// ---- H17 到期计时器（复核 B）：最后一次扫描时还没停够 2 小时，之后再没有任何事件 —— 到点也要写；同一个会话停两次写两条
+fs.writeFileSync(MODE, 'accept');
+clearPend();
+memo(['scribe', '--init']);   // auto 在 scribe 没建过水位时整轮跳过（免得回溯全部历史）；真实环境早就建过
+const CF3 = path.join(CT, 'hs3.jsonl');
+fs.writeFileSync(CF3, claudeTurn('HS3', '把导出功能改成流式写出', 'e.ts'));
+almostDue(CF3, 3);                                   // 再过 3 秒停够 2 小时
+memo(['history', '--scan']);
+memo(['handoff', '--scan']);                         // 这一刻还没停够：不写
+const due17 = memo(['handoff', '--due']).out;
+const before17 = ho().filter((c) => c.session === 'HS3').length + factsOf('claude').filter((r) => r.session === 'HS3').length;
+const t17 = await runTimer();
+const first17 = factsOf('claude').filter((r) => r.session === 'HS3').length;
+// 同一个会话接着干、又停了：计时器再回来写第二条
+fs.appendFileSync(CF3, claudeTurn('HS3', '流式写出加上断点续传', 'f.ts'));
+almostDue(CF3, 2);
+const t17b = await runTimer();
+const hs3 = factsOf('claude').filter((r) => r.session === 'HS3');
+ok('H17 到期计时器：没有新事件也会在停够 2 小时那一刻回来写交接点（经 auto 审过进 facts）；同一个会话停两次写两条；没有要等的就退出',
+  /"inMs":\d+/.test(due17) && before17 === 0 && first17 === 1 && hs3.length === 2 && /断点续传/.test(hs3[1].done) && t17.code === 0 && t17b.code === 0
+  && /\[timer .*到期/.test(autoLog()) && /没有等着到期的会话了/.test(autoLog()),
+  `到期 ${due17.trim()}；之前 ${before17}；第一次计时器 ${t17.ms}ms 后 facts ${first17} 条；第二次 ${t17b.ms}ms 后 ${hs3.length} 条`);
+
+// ---- H18 审核者回的不是判定（复核 D）：算失败、到次数熔断、说出来；候选留着
+fs.writeFileSync(MODE, 'accept');
+for (const k of [4, 5, 6]) {
+  const f = path.join(CT, `hs${k}.jsonl`);
+  fs.writeFileSync(f, claudeTurn(`HS${k}`, `第 ${k} 件事：整理配置项`, `g${k}.ts`));
+  age(f, 3);
+}
+memo(['handoff', '--scan']);
+const mine18 = () => ho().filter((c) => /^HS[456]$/.test(c.session)).length;
+const n18 = mine18();
+fs.writeFileSync(MODE, 'badverdict');
+reset();
+const r18 = memo(['review']);
+fs.writeFileSync(MODE, 'accept');
+ok('H18 审核者回 {}：算这家的失败，连续 2 次就本轮不再叫它，stderr 说清楚，候选全部留着',
+  n18 === 3 && calls().filter((c) => c === 'codex handoff-review').length === 2 && /回的不是/.test(r18.err) && /本轮不再叫它/.test(r18.err) && mine18() === 3,
+  `候选 ${n18}；调用 ${JSON.stringify(calls())}；stderr ${r18.err.trim().split('\n')[0]}`);
+
+// ---- H19 交接点不会被经验候选挤掉（复核 D）：预算只够审一条时，先审交接点
+fs.writeFileSync(path.join(HOME, 'pending', '000-exp.json'), JSON.stringify({ id: 'exp-1', agent: 'claude', title: '一条经验候选', text: '排在文件名最前面' }));
+reset();
+memo(['review', '--limit', '1']);
+ok('H19 一轮只审得了一条时先审交接点：经验候选排在文件名最前也不抢先', calls().join(',') === 'codex handoff-review'
+  && fs.existsSync(path.join(HOME, 'pending', '000-exp.json')), `调用 ${JSON.stringify(calls())}`);
+fs.rmSync(path.join(HOME, 'pending', '000-exp.json'), { force: true });
+memo(['review']);   // 把 H18 留下的审掉
+
+// ---- H20 dsh 的时间边界（复核 E / J）：下一段文件清单的下界是**读之前**的时刻（不是模型返回之后）；事件时间是文件修改时间，不是扫描时刻
+fs.writeFileSync(path.join(HOME, 'handoff-times.txt'), '');
+const dj = JSON.parse(fs.readFileSync(DSHF, 'utf8'));
+dj.record.rows.turnOutline.val.turns.push(turn(5, '把刷新令牌补上', '刷新令牌补上了：过期前五分钟自动刷新，刷新失败时退回重新登录，并写了对应的单元测试，四种情况都覆盖到了。'),
+  turn(6, '再看一下并发刷新', '并发刷新加了单飞锁：同一时刻只有一个请求去刷新，其余等它的结果，避免令牌被刷新两次导致前一个失效。'),
+  turn(7, '刷新失败的日志太吵', '刷新失败的日志降成一行警告，连续失败才升级成错误，并附上最近一次上游返回的状态码，方便排查是网络还是凭据的问题。'),
+  turn(8, '令牌存哪', '令牌存进系统凭据管理器，不再落在配置文件里；旧配置里的令牌第一次启动时迁移过去并清掉，迁移失败会提示手动处理。'));
+fs.writeFileSync(DSHF, JSON.stringify(dj));
+age(DSHF, 3);
+const mtime20 = fs.statSync(DSHF).mtimeMs;
+clearPend();
+memo(['handoff', '--scan']);
+const stubAt = Number(fs.readFileSync(path.join(HOME, 'handoff-times.txt'), 'utf8').split('\n').filter(Boolean)[0]);
+const d20 = ho().find((c) => c.agent === 'dsh') || {};
+const m20 = mark().files[DSHF] || {};
+ok('H20 dsh：水位里的下界是读之前的时刻（早于模型调用）；交接点的事件时间是文件修改时间，不是扫描时刻',
+  !!d20.id && m20.at > 0 && m20.at <= stubAt && Math.abs(Date.parse(d20.ts) - mtime20) < 2000,
+  `下界 ${m20.at}，模型调用 ${stubAt}；事件时间 ${d20.ts}，文件修改时间 ${new Date(mtime20).toISOString()}`);
+memo(['review']);
+
+// ---- H21 墓碑读不全（复核 F）：不能当没有墓碑，已经 forget 的不许在重建后出现
+const PRE = path.join(HOME, 'deny.mjs');
+fs.writeFileSync(PRE, `import fs from 'node:fs';
+const orig = fs.readdirSync;
+fs.readdirSync = function (p, ...a) {
+  if (String(p).replace(/[\\\\/]+$/, '').endsWith(process.env.DENY_DIR)) { const e = new Error('EACCES: permission denied'); e.code = 'EACCES'; throw e; }
+  return orig.call(this, p, ...a);
+};`);
+fs.rmSync(path.join(HOME, 'index.sqlite'), { force: true });
+const r21 = spawnSync(process.execPath, ['--import', pathToFileURL(PRE).href, CLI, 'recall', '--facts', '--repo', PROJ], { env: { ...ENV, DENY_DIR: 'log' }, encoding: 'utf8', cwd: REPO });
+const k21 = spawnSync(process.execPath, ['--import', pathToFileURL(PRE).href, HOOK], { env: { ...ENV, DENY_DIR: 'log' }, input: JSON.stringify({ prompt: '上次做到哪了', session_id: 'hook-s21', cwd: PROJ }), encoding: 'utf8', cwd: REPO });
+ok('H21 墓碑目录读不了：recall --facts 非零退出、说明原因，被 forget 的不出现；hook 照样退出 0、不注入它',
+  r21.status !== 0 && /读不了/.test(r21.stderr) && !/修复缓存雪崩/.test(r21.stdout) && k21.status === 0 && !/修复缓存雪崩/.test(k21.stdout),
+  `退出码 ${r21.status}；stderr ${String(r21.stderr).trim().split('\n')[0]}；hook 输出 ${String(k21.stdout).length} 字`);
+
+// ---- H22 查询的几个过滤（复核 H：仓库 / 作者 / 时间 / 大小写 / facts 里的墓碑 / 水位前缀 / 覆盖行的待审数 / 按会话去重）都要真起作用
+const PROJ2 = path.join(HOME, 'proj2');
+fs.mkdirSync(path.join(PROJ2, '.git'), { recursive: true });
+const fact = (id, agent, repo, session, ts, done) => ({ id, kind: 'handoff', ts, agent, session, repo, cwd: repo, done, open: '', next: '', files: [], quotes: [] });
+const rec22 = [fact('f-a', 'kimi', PROJ, 'S-a', '2026-10-01T00:00:00.000Z', '甲事项做完了一部分'), fact('f-b', 'kimi', PROJ2, 'S-b', '2026-10-15T00:00:00.000Z', '乙事项做完了一部分'),
+  fact('f-c', 'dsh', PROJ, 'S-c', '2026-10-16T00:00:00.000Z', '丙事项做完了一部分'), fact('f-d', 'dsh', PROJ, 'S-c', '2026-10-17T00:00:00.000Z', '丁事项做完了一部分'),
+  fact('f-e', 'kimi', PROJ, 'S-e', '2026-10-18T00:00:00.000Z', '戊事项做完了一部分')];
+fs.writeFileSync(path.join(HOME, 'facts', 'kimi.jsonl'), `${[rec22[0], rec22[1], rec22[4]].map((r) => JSON.stringify(r)).join('\n')}\n${JSON.stringify({ forget: 'f-e', ts: '2026-10-19T00:00:00.000Z', agent: 'kimi' })}\n`);
+fs.appendFileSync(path.join(HOME, 'facts', 'dsh.jsonl'), `${[rec22[2], rec22[3]].map((r) => JSON.stringify(r)).join('\n')}\n`);
+// 经验日志里有个同名的 kimi.jsonl、水位已经到第 99 行：交接点的水位（facts/kimi.jsonl）不能被它顶掉
+fs.rmSync(path.join(HOME, 'index.sqlite'), { force: true });
+fs.mkdirSync(path.join(HOME, 'log'), { recursive: true });
+fs.writeFileSync(path.join(HOME, 'log', 'kimi.jsonl'), '');
+memo(['recall', '--facts', '--repo', PROJ]);   // 建库
+spawnSync(process.execPath, ['--input-type=module', '-e', "import Database from 'libsql'; const db = new Database(process.argv[1]); db.prepare(\"DELETE FROM srcmark WHERE file LIKE 'facts/%'\").run(); db.prepare('DELETE FROM fact').run(); db.prepare(\"INSERT OR REPLACE INTO srcmark(file, lines) VALUES ('kimi.jsonl', 99)\").run(); db.close();", path.join(HOME, 'index.sqlite')], { cwd: REPO });
+const ids = (args) => { try { return JSON.parse(memo(['recall', '--facts', ...args, '--json']).out.trim().split('\n').pop()).map((r) => r.id).filter((x) => x.startsWith('f-')).join(','); } catch { return 'ERR'; } };
+const q22 = {
+  repo: ids(['--repo', PROJ]), by: ids(['--repo', PROJ, '--by', 'dsh']), since: ids(['--repo', PROJ, '--since', '2026-10-10']),
+  caseFlip: ids(['--repo', PROJ.replace(/[a-z]/g, (c) => c.toUpperCase())]),
+};
+// 按会话去重再截条数：单独一个仓库，最新两条是同一个会话
+const PROJ3 = path.join(HOME, 'proj3');
+fs.mkdirSync(path.join(PROJ3, '.git'), { recursive: true });
+fs.appendFileSync(path.join(HOME, 'facts', 'dsh.jsonl'), `${[fact('g-1', 'dsh', PROJ3, 'S-x', '2026-10-17T00:00:00.000Z', '己事项做完了一部分'),
+  fact('g-2', 'dsh', PROJ3, 'S-x', '2026-10-16T00:00:00.000Z', '庚事项做完了一部分'), fact('g-3', 'dsh', PROJ3, 'S-y', '2026-10-15T00:00:00.000Z', '辛事项做完了一部分')]
+  .map((r) => JSON.stringify(r)).join('\n')}\n`);
+const idsG = (args) => { try { return JSON.parse(memo(['recall', '--facts', ...args, '--json']).out.trim().split('\n').pop()).map((r) => r.id).join(','); } catch { return 'ERR'; } };
+q22.distinct = idsG(['--repo', PROJ3, '--limit', '2', '--distinct-session']);
+q22.plain = idsG(['--repo', PROJ3, '--limit', '2']);
+fs.writeFileSync(path.join(HOME, 'pending', 'ho-x1.json'), JSON.stringify({ id: 'ho-x1', kind: 'handoff', agent: 'kimi', title: 'x' }));
+fs.writeFileSync(path.join(HOME, 'pending', 'ho-x2.json'), JSON.stringify({ id: 'ho-x2', kind: 'handoff', agent: 'kimi', title: 'y' }));
+const cover22 = memo(['recall', '--facts', '--repo', PROJ2]).out;
+fs.rmSync(path.join(HOME, 'pending', 'ho-x1.json')); fs.rmSync(path.join(HOME, 'pending', 'ho-x2.json'));
+ok('H22 查询过滤：按仓库、按作者、按时间、Windows 路径不分大小写、facts 里的墓碑、和经验同名文件的水位分开、覆盖行的全库待审数、按会话去重再截条数',
+  q22.repo === 'f-d,f-c,f-a' && q22.by === 'f-d,f-c' && q22.since === 'f-d,f-c' && q22.caseFlip === q22.repo && q22.distinct === 'g-1,g-3' && q22.plain === 'g-1,g-2'
+  && /乙事项/.test(cover22) && /全库另有 2 条交接点在等审核/.test(cover22),
+  `${JSON.stringify(q22)}；覆盖行 ${cover22.trim().split('\n').pop()}`);
+
+// ---- H23 dsh 的文件清单真的从修改历史来（复核 H：原来强制清单为空测试照样绿）
+const DH = path.join(HOME, 'dsh-hist');
+const SID23 = 'session-0eeee000-0000-4000-8000-000000000002';
+fs.mkdirSync(path.join(DH, 'p', 's23'), { recursive: true });
+const evT = Date.now() - 10 * 1000;
+const ev23 = (seq, type, data) => ({ type, seq, time: evT + seq, data });
+fs.writeFileSync(path.join(DH, 'p', 's23', 'session.v3.jsonl.zstd'), Buffer.concat([
+  { type: 'session', version: 3, id: SID23, createdAt: evT, cwd: PROJ, isSeeded: false },
+  ev23(0, 'user/message', { content: [{ type: 'text', text: '把限流加上' }], source: { kind: 'user' } }),
+  ev23(1, 'tool/call', { callId: 'd23', name: 'edit', arguments: JSON.stringify({ file_path: path.join(PROJ, 'src', 'ratelimit.ts'), old_string: 'a', new_string: 'b' }) }),
+  ev23(2, 'tool/result', { message: { source: { kind: 'tool', callId: 'd23' }, content: [{ type: 'tool-result', toolCallId: 'd23', isError: false }] } }),
+].map((r) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(r)}\n`)))));
+const DSHF2 = path.join(DT, `${SID23}.json`);
+fs.writeFileSync(DSHF2, JSON.stringify({ version: 7, record: { identity: { cwd: PROJ }, rows: {
+  titleInput: { val: { first: { text: '把限流加上' } } },
+  turnOutline: { val: { turns: [turn(1, '把限流加上', '限流加上了：按用户和接口两级计数，超限返回 429 和重试时间；令牌桶参数从配置读，测试覆盖了突发和平稳两种流量。'),
+    turn(2, '限流的指标也导出', '限流命中次数和当前令牌数都导出成指标了，面板上加了两张图；告警阈值还没定，下一步和运维一起定。'),
+    turn(3, '白名单接口不限流', '健康检查和内部回调两类接口加进白名单，不计数；白名单按路由前缀匹配，配置里能改，改完热加载。'),
+    turn(4, '限流规则要能灰度', '规则加了灰度开关：先只记录不拦截，观察命中分布一周再打开；现在默认只记录，打开的时间还要和产品确认。')] } },
+  turnBoundary: { val: { openTurnStartSeq: null } }, sessionStats: { val: { toolMs: 800 } } } } }));
+age(DSHF2, 3);
+clearPend();
+memo(['history', '--scan'], { AGENTMEM_HISTORY_SOURCES: JSON.stringify({ claude: [CT], codex: [XT], dsh: [DH] }) });
+memo(['handoff', '--scan']);
+const d23 = ho().find((c) => c.session === SID23) || {};
+ok('H23 dsh 交接点的文件清单来自修改历史（会话 id 对得上 v3 会话头的 id）', (d23.files || []).some((f) => f.path.endsWith('ratelimit.ts') && f.status === 'ok'),
+  `files ${JSON.stringify(d23.files)}`);
+
+// ---- H17c 生产里的路径：auto 正常跑完（会话还没停够），自己起计时器，计时器到点回来写
+const CF7 = path.join(CT, 'hs7.jsonl');
+fs.writeFileSync(CF7, claudeTurn('HS7', '把重试改成指数退避', 'r.ts'));
+almostDue(CF7, 4);
+spawnSync(process.execPath, [path.join(REPO, 'bin', 'auto.mjs'), '--worker', '--via', 'test', '--home', HOME], {
+  env: { ...ENV, AGENTMEM_TIMER_POLL_MS: '300', AGENTMEM_TIMER_GAP_MS: '500' }, stdio: 'ignore', windowsHide: true });
+let hs7 = 0;
+for (let i = 0; i < 120 && !hs7; i++) { await new Promise((r) => setTimeout(r, 500)); hs7 = factsOf('claude').filter((r) => r.session === 'HS7').length; }
+ok('H17c auto 跑完时还有没停够的会话：自己起计时器，计时器到点回来写交接点', hs7 === 1 && /\[timer\] 最早 .*已起计时器/.test(autoLog()), `facts ${hs7}`);
+await new Promise((r) => setTimeout(r, 1500));   // 让计时器退出
+
+// ---- H24 文件清单的上界（复核 E）：修改历史里同一个会话、晚于这一段结尾的调用不算进这一段
+const old24 = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+const late24 = new Date(Date.now() - 60 * 1000).toISOString();
+const line24 = (r) => `${JSON.stringify(r)}\n`;
+const CF8 = path.join(CT, 'hs8.jsonl');
+fs.writeFileSync(CF8, [
+  { type: 'user', sessionId: 'HS8', timestamp: old24, cwd: PROJ, origin: { kind: 'human' }, message: { role: 'user', content: '先把旧接口标成废弃' } },
+  { type: 'assistant', sessionId: 'HS8', timestamp: old24, cwd: PROJ, message: { role: 'assistant', content: [{ type: 'text', text: `好的。${FILLER.repeat(10)}` },
+    { type: 'tool_use', id: 'toolu_h24a', name: 'Edit', input: { file_path: path.join(PROJ, 'src', 'early.ts'), old_string: 'a', new_string: 'b' } }] } },
+  { type: 'user', sessionId: 'HS8', timestamp: old24, cwd: PROJ, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_h24a', is_error: false }] } },
+].map(line24).join(''));
+age(CF8, 3);
+// 同一个会话后来在另一个文件里又动了别的文件（时间晚于这一段的结尾）
+fs.writeFileSync(path.join(CT, 'hs8-later.jsonl'), [
+  { type: 'assistant', sessionId: 'HS8', timestamp: late24, cwd: PROJ, message: { role: 'assistant', content: [
+    { type: 'tool_use', id: 'toolu_h24b', name: 'Edit', input: { file_path: path.join(PROJ, 'src', 'later.ts'), old_string: 'a', new_string: 'b' } }] } },
+].map(line24).join(''));
+clearPend();
+memo(['history', '--scan']);
+memo(['handoff', '--scan']);
+const c24 = ho().find((c) => c.session === 'HS8') || {};
+ok('H24 文件清单有上界：同一个会话晚于这一段结尾的调用不算进来', (c24.files || []).some((f) => f.path.endsWith('early.ts')) && !(c24.files || []).some((f) => f.path.endsWith('later.ts')),
+  `files ${JSON.stringify((c24.files || []).map((f) => path.basename(f.path)))}`);
+memo(['review']);
+
+// ---- H25 暂存的交接点元数据不像样（复核 C）：区间不合法、交接水位的 end 不是整数 —— 隔离，不发布、不删
+fs.mkdirSync(path.join(HOME, 'pending'), { recursive: true });
+fs.writeFileSync(path.join(HOME, 'pending', 'bad1.json.htmp'), JSON.stringify({ id: 'bad1', kind: 'handoff', sourceFile: CF, window: [null, 5], done: 'x' }));
+fs.writeFileSync(path.join(HOME, 'pending', 'bad2.json.htmp'), JSON.stringify({ id: 'bad2', kind: 'handoff', sourceFile: CF, window: [3, 1], done: 'y' }));
+const mk25 = mark(); mk25.files[CF2].end = 'bad';
+fs.writeFileSync(path.join(HOME, 'handoffmark.json'), JSON.stringify(mk25));
+fs.writeFileSync(path.join(HOME, 'pending', 'bad3.json.htmp'), JSON.stringify({ id: 'bad3', kind: 'handoff', sourceFile: CF2, window: [0, 2], done: 'z' }));
+memo(['handoff', '--scan']);
+const pn25 = fs.readdirSync(path.join(HOME, 'pending'));
+ok('H25 区间不合法 / 交接水位坏了：原样挪成 .corrupt，不发布也不删', ['bad1', 'bad2', 'bad3'].every((b) => pn25.includes(`${b}.json.htmp.corrupt`)) && !pn25.some((n) => /^bad\d\.json$/.test(n)),
+  pn25.filter((n) => n.startsWith('bad')).join(','));
+const mk25b = mark(); mk25b.files[CF2].end = 0;
+fs.writeFileSync(path.join(HOME, 'handoffmark.json'), JSON.stringify(mk25b));
+for (const n of pn25.filter((x) => x.startsWith('bad'))) fs.rmSync(path.join(HOME, 'pending', n), { force: true });
+
+// ---- H26 只卡住、什么也没做成的一段（复核 D）：done 可以空，open 有内容就写
+fs.writeFileSync(MODE, 'stuck');
+const CF9 = path.join(CT, 'hs9.jsonl');
+fs.writeFileSync(CF9, claudeTurn('HS9', '跑一下生产库的迁移', null));
+age(CF9, 3);
+clearPend();
+memo(['handoff', '--scan']);
+fs.writeFileSync(MODE, 'accept');
+const c26 = ho().find((c) => c.session === 'HS9') || {};
+ok('H26 只卡住的一段：done 为空、open 有内容，照样写交接点（不逼模型编一个已做）', c26.done === '' && /外键约束/.test(c26.open) && /卡住/.test(c26.title), `done=${JSON.stringify(c26.done)} title=${c26.title}`);
+memo(['review']);
+
+// ---- H27 会话文件被复制（复核 D）：同一个会话、一模一样的一段已经交接过 —— 不再写第二条、不叫模型
+fs.copyFileSync(path.join(CT, 'hs4.jsonl'), path.join(CT, 'hs4-copy.jsonl'));
+age(path.join(CT, 'hs4-copy.jsonl'), 3);
+reset();
+const r27 = memo(['handoff', '--scan']);
+ok('H27 复制出来的会话文件：同一段已经交接过，记为重放，不叫模型、不写第二条', !calls().includes('claude handoff') && /重放（同一段已交接过）1 段/.test(r27.out)
+  && factsOf('claude').filter((r) => r.session === 'HS4').length + ho().filter((c) => c.session === 'HS4').length === 1, r27.out.trim().split('\n').pop());
+
+// ---- H28 hook 的时间预算（复核 G）：经验召回卡住时，交接点照样在预算内注入
+const t28 = Date.now();
+const k28 = spawnSync(process.execPath, [HOOK], {
+  env: { ...ENV, AGENTMEM_HOOK_BUDGET_MS: '3000', AGENTMEM_FAULT: `embed-wait:${path.join(HOME, 'never-open')}` },
+  input: JSON.stringify({ prompt: '继续上次的导出功能改造，接着往下做', session_id: 'hook-s28', cwd: PROJ }), encoding: 'utf8', cwd: REPO });
+const ms28 = Date.now() - t28;
+ok('H28 经验召回卡住：hook 在预算内结束，交接点照样注入', /【最近进展/.test(k28.stdout) && ms28 < 6000 && k28.status === 0, `${ms28}ms，输出 ${String(k28.stdout).length} 字`);
+
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
-fs.rmSync(HOME, { recursive: true, force: true });
+if (results.every((r) => r.pass)) fs.rmSync(HOME, { recursive: true, force: true });
+else console.log(`测试数据目录（未删，可查看）：${HOME}`);
 process.exit(results.every((r) => r.pass) ? 0 : 1);

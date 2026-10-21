@@ -18,7 +18,7 @@ import crypto from 'node:crypto';
 import Database from 'libsql';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
 import { cmdHistoryScan, cmdHistoryQuery, cmdHistoryProbe, cmdHistoryRedact } from '../lib/chain.mjs';
-import { cmdHandoff, gitRootOf } from '../lib/handoff.mjs';
+import { cmdHandoff, gitRootOf, statusText, nextDue } from '../lib/handoff.mjs';
 import { appendVerified, completeLines } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
@@ -384,7 +384,8 @@ async function syncIndex(db, opts = {}) {
   }
   return 0;
 }
-const markSnapshot = (db) => JSON.stringify(db.prepare('SELECT file, lines FROM srcmark ORDER BY file').all().map((x) => [x.file, x.lines]));
+// 只核对经验日志的水位：交接点的水位（facts/ 开头）也在这张表里，交接点一同步就把正在进行的经验同步判成「旧快照」、白白重来
+const markSnapshot = (db) => JSON.stringify(db.prepare("SELECT file, lines FROM srcmark WHERE file NOT LIKE 'facts/%' ORDER BY file").all().map((x) => [x.file, x.lines]));
 async function syncOnce(db, { quiet = true } = {}) {
   let files;
   try { files = fs.readdirSync(LOG_DIR); } catch { return 0; }
@@ -519,11 +520,16 @@ function cmdForget(agent, args) {
 // facts/<agent>.jsonl 是真相源（review 审过才写进去），fact 表从它派生、删了能重建（reindex 之后下一次查询就补回来）。
 // 被 forget 的：墓碑可能写在 log/（memo forget 写在执行者自己的 log 里）也可能写在 facts/，两处都认；
 // 每次同步都对整张表重新执行一遍删除 —— 墓碑先到、交接点后进表的顺序也挡得住。
+// 墓碑读不全就**不往下查**：原来目录读不了（EACCES / EIO）一律当没有墓碑，已经 forget 的交接点在重建后又出现、退出码 0
+// （交接点复核第二稿 F）。只有目录不存在算「没有」；其余错误抛出去，查询明说失败，hook 那边接住、不注入。
 function forgottenIds() {
   const out = new Set();
   for (const dir of [LOG_DIR, path.join(ROOT, 'facts')]) {
     let names = [];
-    try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+    try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch (e) {
+      if (e.code === 'ENOENT') continue;
+      throw new Error(`读不了 ${path.basename(dir)}/（${e.code || e.message}），判断不了哪些交接点已经被 forget，不查`);
+    }
     for (const f of names) {
       for (const l of completeLines(fs.readFileSync(path.join(dir, f), 'utf8'))) {
         try { const r = JSON.parse(l); if (r && r.forget) out.add(String(r.forget)); } catch { /* 坏行 */ }
@@ -532,9 +538,8 @@ function forgottenIds() {
   }
   return out;
 }
-const STATUS_TEXT = { ok: '成功', error: '失败', unknown: '结果未知', mixed: '有成功有失败', static: '静态发现、执行未知' };
 // 交接点的三栏拼成一段正文进全文表（查询、注入都用它）
-const handoffText = (r) => [`已做：${r.done || ''}`, r.open ? `没做完：${r.open}` : '', r.next ? `下一步：${r.next}` : ''].filter(Boolean).join('\n');
+const handoffText = (r) => [r.done ? `已做：${r.done}` : '', r.open ? `没做完：${r.open}` : '', r.next ? `下一步：${r.next}` : ''].filter(Boolean).join('\n');
 function syncFacts(db) {
   const dir = path.join(ROOT, 'facts');
   let files = [];
@@ -559,7 +564,7 @@ function syncFacts(db) {
     for (const r of rows) {
       del.run(r.id);   // 按 id 幂等
       put.run(r.id, r.agent || '', r.ts || '', r.repo || '', r.cwd || '', r.session || '',
-        (r.files || []).map((x) => `${x.path}（${(x.ops || []).join('/')}，${STATUS_TEXT[x.status] || x.status || '结果未知'}）`).join('\n'), handoffText(r));
+        (r.files || []).map((x) => `${x.path}（${(x.ops || []).join("/")}，${statusText(x)}）`).join('\n'), handoffText(r));
     }
     for (const g of gone) del.run(g);
     for (const [k, n] of marks) setMark.run(k, n);
@@ -589,9 +594,21 @@ function cmdRecallFacts(args) {
   const rows = db.prepare('SELECT id,agent,ts,repo,cwd,session,files,text FROM fact ORDER BY ts DESC').all()
     .filter((r) => (samePath(r.repo, repo) || (!r.repo && samePath(r.cwd, repo)))
       && (!by || r.agent === by) && (Number.isNaN(since) || Date.parse(r.ts) >= since)
-      && (!grep || `${r.text}\n${r.files}`.toLowerCase().includes(grep)))
-    .slice(0, limit);
-  if (args.json) { process.stdout.write(`${JSON.stringify(rows)}\n`); return; }
+      && (!grep || `${r.text}\n${r.files}`.toLowerCase().includes(grep)));
+  // --distinct-session：每个（agent、会话）只留最新一条，**先去重再截 limit**（hook 用它）。
+  // 原来 hook 先取 20 条再按会话去重，最新 20 条都是同一个会话时第二个会话就看不到了（交接点复核第二稿 G）
+  const picked = [];
+  const seenSess = new Set();
+  for (const r of rows) {
+    if (args['distinct-session']) {
+      const k = `${r.agent}\u0000${r.session || r.id}`;
+      if (seenSess.has(k)) continue;
+      seenSess.add(k);
+    }
+    picked.push(r);
+    if (picked.length >= limit) break;
+  }
+  if (args.json) { process.stdout.write(`${JSON.stringify(picked)}\n`); return; }
   // 覆盖情况：交接点从哪天开始有、还有几条待审 —— 空结果不能被读成「没有进展」
   let started = null;
   try { started = JSON.parse(fs.readFileSync(path.join(ROOT, 'handoffmark.json'), 'utf8')).since || null; } catch { /* 还没跑过 */ }
@@ -601,10 +618,13 @@ function cmdRecallFacts(args) {
       try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'pending', f), 'utf8')).kind === 'handoff'; } catch { return false; }
     }).length;
   } catch { /* 没有 pending */ }
-  const cover = `（交接点${started ? `从 ${localTs(new Date(started).toISOString())} 起才有` : '还没开始记'}；另有 ${waiting} 条在等审核）`;
-  if (!rows.length) { process.stdout.write(`${repo} 没有交接点。${cover}\n`); return; }
+  // 这一行说的是**采集从哪天启用**和**全库**待审的条数：不代表这个仓库从那天起每次停下都有交接点（太短的段、判为闲聊的、
+  // 还没停够 2 小时的都没有），待审的也可能是别的仓库的（交接点复核第二稿 F）
+  const cover = `（交接点采集${started ? `从 ${localTs(new Date(started).toISOString())} 起启用，之前的会话没有` : '还没启用'}；`
+    + `太短、判为闲聊、还没停够 2 小时的段没有交接点；全库另有 ${waiting} 条交接点在等审核）`;
+  if (!picked.length) { process.stdout.write(`${repo} 没有交接点。${cover}\n`); return; }
   process.stdout.write(`${repo} 最近的交接点（会话记录里的说法，不等于真实发生的事）：\n`);
-  for (const r of rows) {
+  for (const r of picked) {
     process.stdout.write(`${localTs(r.ts)}  [${r.agent}]\n${String(r.text).replace(/^/gm, '    ')}\n`);
     const files = String(r.files || '').split('\n').filter(Boolean);
     if (files.length) process.stdout.write(`    动过：${files.slice(0, 5).join('、')}${files.length > 5 ? ` 等 ${files.length} 个文件` : ''}\n`);
@@ -807,7 +827,13 @@ async function main() {
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
     case 'review': return await cmdReview(SCRIBE_CTX, args);
     case 'pending': return cmdPending(SCRIBE_CTX);
-    case 'handoff': return await cmdHandoff(SCRIBE_CTX, args);
+    case 'handoff':
+      if (args.due) {   // 最早什么时候有会话停够 2 小时（计时器用的那个算法，见 bin/handoff-timer.mjs）
+        const d = nextDue(ROOT);
+        process.stdout.write(d === null ? '没有等着到期的会话\n' : `${JSON.stringify({ due: new Date(d).toISOString(), inMs: d - Date.now() })}\n`);
+        return;
+      }
+      return await cmdHandoff(SCRIBE_CTX, args);
     case 'history':
       if (args.scan) return await cmdHistoryScan(ROOT);
       if (args.probe) return cmdHistoryProbe(ROOT);
