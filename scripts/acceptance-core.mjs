@@ -14,7 +14,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-test-'));
 // 模型缓存指向机器上那一份 —— 临时 HOME 每次都是空的，跟着它走会每跑一次验收重下 130MB 模型。
 const env = (agent, extra = {}) => ({
   ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: agent,
-  AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache', ...extra,
+  AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'), ...extra,
 });
 
 const results = [];
