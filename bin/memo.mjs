@@ -128,6 +128,11 @@ const CREATE_INDEX_SQL = `CREATE VIRTUAL TABLE IF NOT EXISTS mem USING fts5(
 // 日志是 append-only，所以「已索引行数」就是可靠水位，不需要比对内容。
 const CREATE_MARK_SQL = 'CREATE TABLE IF NOT EXISTS srcmark(file TEXT PRIMARY KEY, lines INTEGER NOT NULL)';
 const CREATE_VEC_SQL = 'CREATE TABLE IF NOT EXISTS vec(id TEXT PRIMARY KEY, v BLOB NOT NULL)';
+// 处理过的墓碑：遗忘对同一个 id 永久生效。只靠「这一批里的墓碑过滤这一批的记录」不够 ——
+// 第二十二轮复核实测：先读到墓碑（处理掉、水位越过），原记录后到（同一个文件里迟到，或者在列目录之后才建出来的文件里），
+// 下一批就把它当新记录插回去，以后一直检索得到。
+const CREATE_FORGOT_SQL = 'CREATE TABLE IF NOT EXISTS forgotten(id TEXT PRIMARY KEY)';
+const CREATE_META_SQL = 'CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT)';
 
 function openIndex() {
   const db = new Database(INDEX_PATH);
@@ -136,7 +141,33 @@ function openIndex() {
   db.prepare(CREATE_INDEX_SQL).run();
   db.prepare(CREATE_MARK_SQL).run();
   db.prepare(CREATE_VEC_SQL).run();
+  db.prepare(CREATE_FORGOT_SQL).run();
+  db.prepare(CREATE_META_SQL).run();
+  backfillForgotten(db);
   return db;
+}
+
+// 有 forgotten 表之前建的索引：早先处理过的墓碑没记下来，可能已经有复活的。第一次打开时从完整日志补一遍、顺手删掉复活的；
+// 读日志失败就不标记完成，下次再补
+function backfillForgotten(db) {
+  if (db.prepare("SELECT v FROM meta WHERE k='forgotten-backfill'").get()) return;
+  const ids = [];
+  try {
+    for (const f of fs.readdirSync(LOG_DIR)) {
+      if (!f.endsWith('.jsonl')) continue;
+      for (const line of completeLines(fs.readFileSync(path.join(LOG_DIR, f), 'utf8'))) {
+        try { const r = JSON.parse(line); if (r && r.forget) ids.push(String(r.forget)); } catch { /* 坏行跳过 */ }
+      }
+    }
+  } catch (e) { if (e.code !== 'ENOENT') return; }
+  db.transaction(() => {
+    for (const id of ids) {
+      db.prepare('INSERT OR IGNORE INTO forgotten(id) VALUES (?)').run(id);
+      db.prepare('DELETE FROM mem WHERE id=?').run(id);
+      db.prepare('DELETE FROM vec WHERE id=?').run(id);
+    }
+    db.prepare("INSERT OR REPLACE INTO meta(k, v) VALUES ('forgotten-backfill', '1')").run();
+  }).immediate();
 }
 
 // ---------------------------------------------------------------- 向量
@@ -163,12 +194,7 @@ async function embedMany(texts, prefix) {
   if (process.env.AGENTMEM_FAULT === 'embed-fail') throw Object.assign(new Error('注入的嵌入失败'), { code: 'EMBED_FAIL' });
   // 验收用屏障：停在「已经读了水位和日志、还没提交」这一步，等测试放行 —— 复现两个进程同时建索引的交错（第二十一轮复核）
   const fault = process.env.AGENTMEM_FAULT || '';
-  if (fault.startsWith('embed-wait:')) {
-    const gate = fault.slice('embed-wait:'.length);
-    fs.writeFileSync(`${gate}.entered`, '');
-    const nap = new Int32Array(new SharedArrayBuffer(4));
-    for (let i = 0; i < 1200 && !fs.existsSync(gate); i++) Atomics.wait(nap, 0, 0, 50);
-  }
+  if (fault.startsWith('embed-wait:')) waitGate(fault.slice('embed-wait:'.length));
   const pipe = await embedder();
   const out = [];
   for (const t of texts) {
@@ -339,6 +365,12 @@ function cosine(a, b) {
 // 所以提交时**先在写锁里核对水位表还是读的那一刻的样子**，变了就整批作废、从头再来（最多 3 次）；
 // 三次都被别人抢先就这一次不提交（检索用稍旧的索引，比写回旧快照好）。全文表按 id 幂等，重复提交也不会多一行。
 const STALE = Symbol('stale');
+// 验收用屏障：写下 <gate>.entered，等测试建出 <gate> 再往下走（最多 60 秒）
+function waitGate(gate) {
+  fs.writeFileSync(`${gate}.entered`, '');
+  const nap = new Int32Array(new SharedArrayBuffer(4));
+  for (let i = 0; i < 1200 && !fs.existsSync(gate); i++) Atomics.wait(nap, 0, 0, 50);
+}
 async function syncIndex(db, opts = {}) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const n = await syncOnce(db, opts);
@@ -360,10 +392,13 @@ async function syncOnce(db, { quiet = true } = {}) {
   // 批量做才好给进度，也避免在事务里干耗。
   const pending = [];
   const marks = [];
+  // 验收用屏障：读完某个日志文件、读下一个之前停住（第二十二轮复核 B1 的读取顺序）
+  const readWait = (process.env.AGENTMEM_FAULT || '').match(/^read-wait:([^:]+):(.+)$/);
   for (const f of files) {
     if (!f.endsWith('.jsonl')) continue;
     // 只认完整的行：add 不加锁，读的这一刻可能有人正写到一半（见 lib/jsonl.mjs 的 completeLines）。
     const lines = completeLines(fs.readFileSync(path.join(LOG_DIR, f), 'utf8'));
+    if (readWait && readWait[1] === f) waitGate(readWait[2]);
     const done = getMark.get(f)?.lines ?? 0;
     if (lines.length <= done) continue;
     for (const line of lines.slice(done)) {
@@ -393,17 +428,22 @@ async function syncOnce(db, { quiet = true } = {}) {
     : [];
   const delMem = db.prepare('DELETE FROM mem WHERE id=?');
   const delVec = db.prepare('DELETE FROM vec WHERE id=?');
+  const addForgot = db.prepare('INSERT OR IGNORE INTO forgotten(id) VALUES (?)');
+  const isForgot = db.prepare('SELECT 1 FROM forgotten WHERE id=?');
   // immediate：一开始就拿写锁，核对和写入之间别人插不进来
   const commit = db.transaction(() => {
     if (markSnapshot(db) !== snap) return STALE;   // 读完之后有人同步过：这批是旧快照，作废
-    for (const g of graves) { delMem.run(g); delVec.run(g); }
+    for (const g of graves) { addForgot.run(g); delMem.run(g); delVec.run(g); }
+    let n = 0;
     live.forEach((r, i) => {
+      if (isForgot.get(String(r.id))) return;      // 墓碑早先处理过、原记录现在才读到：不插回去
       indexOne(db, r);
-      if (i === 0 && process.env.AGENTMEM_FAULT === 'index-commit-fail') throw Object.assign(new Error('注入的提交中途失败'), { code: 'INDEX_FAIL' });
+      if (n === 0 && process.env.AGENTMEM_FAULT === 'index-commit-fail') throw Object.assign(new Error('注入的提交中途失败'), { code: 'INDEX_FAIL' });
       putVec.run(r.id, vecToBlob(vectors[i]));
+      n += 1;
     });
-    for (const [f, n] of marks) setMark.run(f, n);
-    return live.length;
+    for (const [f, n2] of marks) setMark.run(f, n2);
+    return n;
   });
   return commit.immediate();
 }
@@ -599,8 +639,12 @@ function cmdWho(agent) {
 
 async function cmdReindex() {
   // 索引是派生的：直接删掉重建，不做增量修复。坏了也不用诊断。
+  // 删不掉（Windows 上别的 memo 进程正开着它，EPERM / EBUSY）就**报失败**：原来吞掉错误、打开旧库增量同步，
+  // 还报「已重建」，旧库里的错误行一条没少（第二十二轮复核）。不存在的不算错（force）。
   for (const suffix of ['', '-wal', '-shm']) {
-    try { fs.rmSync(INDEX_PATH + suffix, { force: true }); } catch { /* 不存在就算了 */ }
+    try { fs.rmSync(INDEX_PATH + suffix, { force: true }); } catch (e) {
+      throw new Error(`删不掉旧索引 ${path.basename(INDEX_PATH + suffix)}（${e.code || e.message}）：多半有别的 memo 进程正开着它。没有重建，等它结束后再跑 memo reindex`);
+    }
   }
   const db = openIndex();
   const n = await syncIndex(db, { quiet: false });  // 水位全清空后，syncIndex 等价于全量重建
