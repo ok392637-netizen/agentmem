@@ -18,6 +18,7 @@ import crypto from 'node:crypto';
 import Database from 'libsql';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
 import { cmdHistoryScan, cmdHistoryQuery, cmdHistoryProbe, cmdHistoryRedact } from '../lib/chain.mjs';
+import { cmdHandoff, gitRootOf } from '../lib/handoff.mjs';
 import { appendVerified, completeLines } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
@@ -128,6 +129,10 @@ const CREATE_INDEX_SQL = `CREATE VIRTUAL TABLE IF NOT EXISTS mem USING fts5(
 // 日志是 append-only，所以「已索引行数」就是可靠水位，不需要比对内容。
 const CREATE_MARK_SQL = 'CREATE TABLE IF NOT EXISTS srcmark(file TEXT PRIMARY KEY, lines INTEGER NOT NULL)';
 const CREATE_VEC_SQL = 'CREATE TABLE IF NOT EXISTS vec(id TEXT PRIMARY KEY, v BLOB NOT NULL)';
+// 仓库交接点：和经验分开的一张全文表，按仓库和时间查，不算向量
+const CREATE_FACT_SQL = `CREATE VIRTUAL TABLE IF NOT EXISTS fact USING fts5(
+  id UNINDEXED, agent UNINDEXED, ts UNINDEXED, repo UNINDEXED, cwd UNINDEXED, session UNINDEXED, files, text, tokenize='trigram'
+)`;
 
 function openIndex() {
   const db = new Database(INDEX_PATH);
@@ -136,6 +141,7 @@ function openIndex() {
   db.prepare(CREATE_INDEX_SQL).run();
   db.prepare(CREATE_MARK_SQL).run();
   db.prepare(CREATE_VEC_SQL).run();
+  db.prepare(CREATE_FACT_SQL).run();
   return db;
 }
 
@@ -469,7 +475,105 @@ function cmdForget(agent, args) {
 `);
 }
 
+// ---------------------------------------------------------------- 仓库交接点（docs/design-session-facts.md 第二稿）
+// facts/<agent>.jsonl 是真相源（review 审过才写进去），fact 表从它派生、删了能重建（reindex 之后下一次查询就补回来）。
+// 被 forget 的：墓碑可能写在 log/（memo forget 写在执行者自己的 log 里）也可能写在 facts/，两处都认；
+// 每次同步都对整张表重新执行一遍删除 —— 墓碑先到、交接点后进表的顺序也挡得住。
+function forgottenIds() {
+  const out = new Set();
+  for (const dir of [LOG_DIR, path.join(ROOT, 'facts')]) {
+    let names = [];
+    try { names = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { continue; }
+    for (const f of names) {
+      for (const l of completeLines(fs.readFileSync(path.join(dir, f), 'utf8'))) {
+        try { const r = JSON.parse(l); if (r && r.forget) out.add(String(r.forget)); } catch { /* 坏行 */ }
+      }
+    }
+  }
+  return out;
+}
+const STATUS_TEXT = { ok: '成功', error: '失败', unknown: '结果未知', mixed: '有成功有失败', static: '静态发现、执行未知' };
+// 交接点的三栏拼成一段正文进全文表（查询、注入都用它）
+const handoffText = (r) => [`已做：${r.done || ''}`, r.open ? `没做完：${r.open}` : '', r.next ? `下一步：${r.next}` : ''].filter(Boolean).join('\n');
+function syncFacts(db) {
+  const dir = path.join(ROOT, 'facts');
+  let files = [];
+  try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.jsonl')); } catch { files = []; }
+  const getMark = db.prepare('SELECT lines FROM srcmark WHERE file=?');
+  const setMark = db.prepare('INSERT INTO srcmark(file,lines) VALUES (?,?) ON CONFLICT(file) DO UPDATE SET lines=excluded.lines');
+  const del = db.prepare('DELETE FROM fact WHERE id=?');
+  const put = db.prepare('INSERT INTO fact(id,agent,ts,repo,cwd,session,files,text) VALUES (?,?,?,?,?,?,?,?)');
+  const gone = forgottenIds();
+  const rows = []; const marks = [];
+  for (const f of files) {
+    const lines = completeLines(fs.readFileSync(path.join(dir, f), 'utf8'));
+    const key = `facts/${f}`;   // 和经验的 claude.jsonl 等水位键分开，不会互相覆盖
+    const done = getMark.get(key)?.lines ?? 0;
+    if (lines.length <= done) continue;
+    for (const l of lines.slice(done)) {
+      try { const r = JSON.parse(l); if (r && r.id && !r.forget && !gone.has(String(r.id))) rows.push(r); } catch { /* 坏行 */ }
+    }
+    marks.push([key, lines.length]);
+  }
+  db.transaction(() => {
+    for (const r of rows) {
+      del.run(r.id);   // 按 id 幂等
+      put.run(r.id, r.agent || '', r.ts || '', r.repo || '', r.cwd || '', r.session || '',
+        (r.files || []).map((x) => `${x.path}（${(x.ops || []).join('/')}，${STATUS_TEXT[x.status] || x.status || '结果未知'}）`).join('\n'), handoffText(r));
+    }
+    for (const g of gone) del.run(g);
+    for (const [k, n] of marks) setMark.run(k, n);
+  }).immediate();
+}
+const samePath = (a, b) => {
+  if (!a || !b) return false;
+  const win = /^[A-Za-z]:[\\/]|^\\\\/.test(a);
+  const n = (x) => (win ? x.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase() : x.replace(/\/+$/, ''));
+  return n(a) === n(b);
+};
+const z2 = (n) => String(n).padStart(2, '0');
+const localTs = (ts) => {
+  const d = ts ? new Date(ts) : null;
+  return d && !Number.isNaN(d.getTime()) ? `${d.getFullYear()}-${z2(d.getMonth() + 1)}-${z2(d.getDate())} ${z2(d.getHours())}:${z2(d.getMinutes())}` : '（时间未知）';
+};
+// memo recall --facts：默认当前目录所在的 git 仓库（不在仓库里就按当前目录比），按事件时间倒序；--json 给 recall-hook 用
+function cmdRecallFacts(args) {
+  const db = openIndex();
+  syncFacts(db);
+  const where = typeof args.repo === 'string' ? path.resolve(args.repo) : process.cwd();
+  const repo = gitRootOf(where) || where;
+  const limit = Number(args.limit) > 0 ? Math.min(Number(args.limit), 100) : 10;
+  const since = typeof args.since === 'string' ? Date.parse(args.since) : NaN;
+  const by = typeof args.by === 'string' ? args.by : null;
+  const grep = typeof args.grep === 'string' ? args.grep.toLowerCase() : null;
+  const rows = db.prepare('SELECT id,agent,ts,repo,cwd,session,files,text FROM fact ORDER BY ts DESC').all()
+    .filter((r) => (samePath(r.repo, repo) || (!r.repo && samePath(r.cwd, repo)))
+      && (!by || r.agent === by) && (Number.isNaN(since) || Date.parse(r.ts) >= since)
+      && (!grep || `${r.text}\n${r.files}`.toLowerCase().includes(grep)))
+    .slice(0, limit);
+  if (args.json) { process.stdout.write(`${JSON.stringify(rows)}\n`); return; }
+  // 覆盖情况：交接点从哪天开始有、还有几条待审 —— 空结果不能被读成「没有进展」
+  let started = null;
+  try { started = JSON.parse(fs.readFileSync(path.join(ROOT, 'handoffmark.json'), 'utf8')).since || null; } catch { /* 还没跑过 */ }
+  let waiting = 0;
+  try {
+    waiting = fs.readdirSync(path.join(ROOT, 'pending')).filter((f) => f.endsWith('.json')).filter((f) => {
+      try { return JSON.parse(fs.readFileSync(path.join(ROOT, 'pending', f), 'utf8')).kind === 'handoff'; } catch { return false; }
+    }).length;
+  } catch { /* 没有 pending */ }
+  const cover = `（交接点${started ? `从 ${localTs(new Date(started).toISOString())} 起才有` : '还没开始记'}；另有 ${waiting} 条在等审核）`;
+  if (!rows.length) { process.stdout.write(`${repo} 没有交接点。${cover}\n`); return; }
+  process.stdout.write(`${repo} 最近的交接点（会话记录里的说法，不等于真实发生的事）：\n`);
+  for (const r of rows) {
+    process.stdout.write(`${localTs(r.ts)}  [${r.agent}]\n${String(r.text).replace(/^/gm, '    ')}\n`);
+    const files = String(r.files || '').split('\n').filter(Boolean);
+    if (files.length) process.stdout.write(`    动过：${files.slice(0, 5).join('、')}${files.length > 5 ? ` 等 ${files.length} 个文件` : ''}\n`);
+  }
+  process.stdout.write(`${cover}\n`);
+}
+
 async function cmdRecall(agent, args) {
+  if (args.facts) return cmdRecallFacts(args);
   const query = args._.join(' ').trim();
   if (!query) die('recall 需要查询词。');
   const limit = Number(args.limit) > 0 ? Math.min(Number(args.limit), 50) : 8;
@@ -634,6 +738,9 @@ async function main() {
       '  memo history <路径> [--grep 文本] [--by agent] [--since 日期] [--limit N] [--diff] [--raw] [--unknown]',
       '                                               这个文件被哪个 agent、什么时候、在什么上下文里改过（只读）',
       '  memo history --scan | --probe | --redact <id>  扫各家会话记录建索引 / 自检覆盖 / 清掉一条误存的摘要',
+      '  memo handoff --scan | --now                   给停下来的会话写交接点（--now 不等两小时）',
+      '  memo recall --facts [--repo 路径] [--by agent] [--since 日期] [--limit N]',
+      '                                               这个仓库最近的交接点：已做 / 没做完 / 下一步（默认当前目录所在仓库）',
       '',
       '  身份来自环境变量 AGENTMEM_AGENT，或 --agent <名字>。没有默认值。',
       `  数据在 ${ROOT}`,
@@ -656,12 +763,13 @@ async function main() {
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
     case 'review': return await cmdReview(SCRIBE_CTX, args);
     case 'pending': return cmdPending(SCRIBE_CTX);
+    case 'handoff': return await cmdHandoff(SCRIBE_CTX, args);
     case 'history':
       if (args.scan) return await cmdHistoryScan(ROOT);
       if (args.probe) return cmdHistoryProbe(ROOT);
       if (typeof args.redact === 'string') return await cmdHistoryRedact(ROOT, args.redact);
       return cmdHistoryQuery(ROOT, args);
-    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history`);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history / handoff`);
   }
 }
 

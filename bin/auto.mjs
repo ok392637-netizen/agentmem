@@ -190,7 +190,8 @@ log(`[环境] ${NET_VARS.map((k) => {
   return /PROXY$/.test(k) && k !== 'NO_PROXY' ? `${k}=${v.replace(/\/\/[^@/]*@/, '//')}` : `${k}=有`;
 }).join(' ')} DEEPSEEK_API_KEY=${process.env.DEEPSEEK_API_KEY ? '有' : '无'}`);
 // history --scan 排在最前：它不叫模型、每轮最多 5 分钟、用自己的锁（见 lib/chain.mjs），不耽误后面两步
-for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['review']]) {
+// handoff --scan 排在 scribe 之后、review 之前：它查修改历史的索引（history 先跑），写出的交接点这一轮就能审
+for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['handoff', '--scan'], ['review']]) {
   const t0 = Date.now();
   try {
     // spawnSync 而不是 execFileSync：后者成功时**只给 stdout**，stderr 直接丢掉。
