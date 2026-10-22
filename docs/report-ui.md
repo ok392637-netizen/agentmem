@@ -54,11 +54,11 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 - 异步目录链接和绝对模型路径：修复前 31/33；排队请求实际读到库外合成正文。修复后两个请求均 403、无库外正文。
 - 模型规则：收紧前 36/45，11 个上游非法值有 9 个仍能启动；收紧后全部拒绝。
 - 相对 HOME：修复前 45/46、GET 403；修复后 GET 200，库外链接仍 403。
-- 原始输出：[ui-acceptance-red.txt](ui-acceptance-red.txt)。浏览器展示与页码也先红后绿：[红灯](ui-browser-red.json)、[展示绿灯](ui-browser-green.json)、[操作绿灯](ui-browser-functional.json)。
+- 浏览器展示与页码也先红后绿。红灯 / 绿灯的原始输出是开发过程记录，没有随仓库发布。
 
 ## 七套验收
 
-全部数据使用 fs.mkdtempSync 临时 AGENTMEM_HOME，没有在真实库起服务。旧脚本不改，使用临时 homedir 预加载器隔离默认来源及模型缓存，见 [隔离说明](ui-validation-environment.md)。
+全部数据使用 fs.mkdtempSync 临时 AGENTMEM_HOME，没有在真实库起服务。旧脚本不改，使用临时 homedir 预加载器隔离默认来源及模型缓存。
 
 | 套件 | 最后非空行（原样） |
 |---|---|
@@ -67,10 +67,10 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 | chain | `=== 25/25 通过 ===` |
 | detach | `=== 5/5 通过 ===` |
 | scribe | `测试数据目录（未删，可查看）：<临时目录>`；汇总 `=== 72/72 通过 ===` |
-| handoff | `=== 31/31 通过 ===` |
+| handoff | `=== 31/31 通过 ===`（合并 master 的交接点收口后是 33/33） |
 | ui | `UI 验收：46/46 通过。` |
 
-- 上表各套最终单套 exit 均为 0。最终整轮入口曾因 detach 首次 4/5 退出 1；保留失败日志后，仅复跑 detach 一次，5/5。不是“一次全部通过”。
+- 上表各套最终单套 exit 均为 0。最终整轮入口曾因 detach 首次 4/5 退出 1；保留失败日志后，仅复跑 detach 一次，5/5。不是“一次全部通过”。发布前复核独立复跑 detach 也是 4/5，同一个采样时序问题，见 [known-issues.md](known-issues.md)。
 - 最后共享读取提取后，仅重跑受影响的 core、scribe、handoff，均 exit 0。
 - UI 验收用 CLI/UI 共用的确定性向量桩；旧验收在临时缓存实际加载嵌入/精排模型，浏览器另验证真实模型搜索。
 - history H1、scribe 第 10 条原文称“真实会话”，本次实际是隔离目录的合成磁盘样本，不当成真实用户样本验证。
@@ -79,9 +79,9 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 ## 浏览器与审核
 
 - 已确认引证、文件对象、历史摘要、审核来源、HTML 文本渲染、fragment、新增/编辑/两种撤销、通过/驳回、真实模型搜索、焦点/光标、页码，以及 390px 深色布局。
-- [桌面](ui-desktop.png)、[窄屏深色](ui-mobile-dark.png)、[响应式断言](ui-responsive-check.json)；内容全为临时夹具。
+- [桌面](ui-desktop.png)、[窄屏深色](ui-mobile-dark.png)；内容全为临时夹具。
 - 实际参与：当前 Codex 负责人；frontend/acceptance 两位 executor（工具配置 GPT-6 Sol）；独立 code-reviewer/architect（工具配置 GPT-6 Astra）。早期代码审核未取得完整回传后，另由未参与编写的 code-reviewer 完成冷上下文审核。
-- 代码 APPROVE，未解决问题 0；架构 WATCH，已解除已复现问题导致的 BLOCK。按 code-review 技能合并规则，总建议 COMMENT。见 [审核记录](ui-review.md)。
+- 代码 APPROVE，未解决问题 0；架构 WATCH，已解除已复现问题导致的 BLOCK。按 code-review 技能合并规则，总建议 COMMENT。发布前另有一轮冷启动复核（只有安全 / 丢数据类问题挡发布），其余问题记在 [known-issues.md](known-issues.md)。
 - Claude 未调用，不宣称完成设计文档提及的 Claude 签审。
 
 ## 没做完与限制
@@ -94,9 +94,9 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 ## 发现但未修的既有 bug
 
 1. **CLI 自动经验 review 的 title/text 没有入库脱敏。** 原代码直接保存候选，和设计描述不完全一致。为保持 CLI 行为，未改默认值；共用提交函数增加 sanitize，仅人工 UI 批准启用。交接点原脱敏保留。
-2. **detach 验收有清理采样窗口。** 旧脚本见 review 日志后立刻查 auto.running，而 bin/auto.mjs 在退出回调才删。首轮失败后文件确实随后消失，单独复跑通过；未改旧脚本或 worker。失败日志：.omx/ui-validation/detach-first-failure.log。
+2. **detach 验收有清理采样窗口。** 旧脚本见 review 日志后立刻查 auto.running，而 bin/auto.mjs 在退出回调才删。首轮失败后文件确实随后消失，单独复跑通过；未改旧脚本或 worker。
 
 ## 工作区约束
 
-只改 ui 工作区，未暂存/commit。package.json、package-lock.json、仓库配置和旧验收未改，无新增 npm 依赖。edits/zstdframes/redact、其他 design 文档未改，chain 原行为保持。源码未引入 BOM；原文件备份在 .omx/ui-backups/*.bak.20261021，前端备份日期 20261022。
+只改 ui 工作区，未暂存/commit。package.json、package-lock.json、仓库配置和旧验收未改，无新增 npm 依赖。edits/zstdframes/redact、其他 design 文档未改，chain 原行为保持。源码未引入 BOM。
 
