@@ -9,7 +9,7 @@
 // 做法：auto worker 每次跑完，还有没到期的会话就起一个计时器（已经有一个在跑就让路，见进程锁）。
 // 它睡到最早的到期时刻，跑一遍 auto（history → scribe → handoff → review），再看下一个到期的；没有了就退出。
 // - 分段睡（最多 POLL_MS 一段）：机器睡眠时计时器会停，醒来按墙钟重新算，过期的当场补上。
-// - 跑完还是到期（模型挂了、auto 被别人占着）：间隔翻倍重试，连续 6 次没进展就退出，交给下一次会话事件。
+// - 跑完没有进展（交接水位和待审数都没变：模型挂了、auto 被别人占着）：间隔翻倍重试，连续 6 次就退出，交给下一次会话事件。积压多、每轮都在推进时不算卡住。
 // - 机器重启会把它弄没：下一次任何会话事件拉起 auto 时重新起一个。
 // 输出写进 auto.log（[timer] 开头）。
 // ============================================================================
@@ -19,7 +19,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { holdLock } from '../lib/oslock.mjs';
-import { nextDue } from '../lib/handoff.mjs';
+import { nextDue, handoffProgress } from '../lib/handoff.mjs';
 
 const argOf = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 const ROOT = argOf('--home') || process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
@@ -45,6 +45,7 @@ for (;;) {
   if (t === null) { log('没有等着到期的会话了，退出'); break; }
   if (t > Date.now()) { await sleep(Math.min(t - Date.now(), POLL_MS)); continue; }
   log(`到期（${stamp(t)}），跑一遍 auto`);
+  const before = handoffProgress(ROOT);
   // 直接以 worker 身份跑（--worker）：不带它的话 auto 会经 WMI 把自己转到后台、马上退出 ——
   // 这里就以为跑完了、立刻再判一次到期；后台那个 worker 的来源也变成 wmi，跑完又起一个计时器（验收 H17 实测）。
   // 计时器本身已经是脱离会话的后台进程，不需要再转一次
@@ -53,10 +54,11 @@ for (;;) {
   });
   if (r.error || r.status !== 0) log(`auto 没正常结束（${r.error ? r.error.message : `退出码 ${r.status}`}）`);
   const after = due();
-  if (after !== null && after <= Date.now()) {
+  // 「没进展」= 跑完还到期，**而且**交接水位和待审数都没变：积压多时每轮都在推进，不算卡住（第三稿复核 G1）
+  if (after !== null && after <= Date.now() && handoffProgress(ROOT) === before) {
     stuck += 1;
-    if (stuck >= GIVE_UP) { log(`连续 ${stuck} 次跑完还是到期（多半模型调用失败），退出，交给下一次会话事件`); break; }
-    log(`跑完还是到期，${gap >= 60000 ? `${Math.round(gap / 60000)} 分钟` : `${Math.round(gap / 1000)} 秒`}后再试`);
+    if (stuck >= GIVE_UP) { log(`连续 ${stuck} 次跑完没有进展（多半模型调用失败），退出，交给下一次会话事件`); break; }
+    log(`跑完没有进展，${gap >= 60000 ? `${Math.round(gap / 60000)} 分钟` : `${Math.round(gap / 1000)} 秒`}后再试`);
     await sleep(gap);
     gap = Math.min(gap * 2, GAP_MAX);
   } else { stuck = 0; gap = GAP_MS; }
