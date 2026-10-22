@@ -184,6 +184,10 @@ const SECRETS = [
   'curl --token SECRETCLI1 https://x',
   'tool --api-key "SECRET CLI2" --verbose',
   'Authorization: Digest username="a", realm="r", response="SECRETDIGEST"',
+  // 第四稿复核：引号里有另一种引号、YAML 的多行块
+  "password: \"correct horse's SECRETQ staple\"",
+  'password: |\n  SECRETBLOCK multiline value\n  more',
+  'api_key: >-\n  SECRETFOLD',
 ];
 const leaks = SECRETS.filter((s) => redact(s).includes('SECRET'));
 ok('R1 各类密钥格式都被抹掉', leaks.length === 0,
@@ -194,7 +198,7 @@ const hurt = PLAIN.filter((s) => redact(s) !== s);
 ok('R2 普通文本不被误伤（作者名、passthrough、句子里的 token / password、路径）', hurt.length === 0,
   `${PLAIN.length} 条，被改动 ${hurt.length} 条${hurt.length ? `：${hurt.map((s) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);
 // 1–3 个字符的短值（第三稿复核：原来要求至少 4 个字符，password=abc 原样留着）
-const SHORT = [['password=abc', 'abc'], ['{"password":"abc"}', 'abc'], ['pwd: xy', 'xy'], ["passwd='q1'", 'q1']];
+const SHORT = [['password=abc', 'abc'], ['{"password":"abc"}', 'abc'], ['pwd: xy', 'xy'], ["passwd='q1'", 'q1'], ['password=ab*', 'ab*']];
 const shortLeaks = SHORT.filter(([s, v]) => redact(s).includes(v));
 ok('R4 短值也抹（键名正好以敏感词结尾时）', shortLeaks.length === 0,
   `${SHORT.length} 条，没抹掉 ${shortLeaks.length} 条${shortLeaks.length ? `：${shortLeaks.map(([s]) => JSON.stringify(redact(s))).join(' | ')}` : ''}`);
