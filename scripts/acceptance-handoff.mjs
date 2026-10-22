@@ -44,6 +44,9 @@ if (kind === 'handoff') {
   }) + '\\n');
 } else if (kind === 'handoff-review') {
   if (mode === 'badverdict') { process.stdout.write('{}\\n'); process.exit(0); }
+  if (mode === 'review-fail-once' && !fs.existsSync(${JSON.stringify(HOME)} + '/review-failed-once')) {
+    fs.writeFileSync(${JSON.stringify(HOME)} + '/review-failed-once', ''); process.stderr.write('审核那次炸了\\n'); process.exit(7);
+  }
   process.stdout.write(JSON.stringify({ accept: mode !== 'reject', reason: mode === 'reject' ? '已做里写了摘段里没有的结论' : '忠实' }) + '\\n');
 } else if (kind === 'review') {
   process.stdout.write(JSON.stringify({ accept: true, reason: 'ok' }) + '\\n');
@@ -136,7 +139,10 @@ age(CF, 3);
 reset();
 const h5 = memo(['handoff', '--scan']);
 // 太短的这个样子看过了：计时器不能对着它反复回来（--due 不再算它）
+// （H3 那条交接点还在待审，待审的也算到期 —— 先挪开再看，只看会话文件这一边）
+fs.renameSync(path.join(HOME, 'pending'), path.join(HOME, 'pending.aside'));
 const due5 = memo(['handoff', '--due']).out;
+fs.renameSync(path.join(HOME, 'pending.aside'), path.join(HOME, 'pending'));
 ok('H5 新内容太短：不写、不叫模型、水位不动；这个样子看过了，不再算到期', ho().length === 1 && calls().length === 0 && mark().files[CF].end === end5 && /太短还在等的 1 段/.test(h5.out)
   && /没有等着到期的会话/.test(due5), `${h5.out.trim()}；--due ${due5.trim()}`);
 
@@ -482,6 +488,7 @@ fs.writeFileSync(path.join(CT, 'hs8-later.jsonl'), [
   { type: 'assistant', sessionId: 'HS8', timestamp: late24, cwd: PROJ, message: { role: 'assistant', content: [
     { type: 'tool_use', id: 'toolu_h24b', name: 'Edit', input: { file_path: path.join(PROJ, 'src', 'later.ts'), old_string: 'a', new_string: 'b' } }] } },
 ].map(line24).join(''));
+age(path.join(CT, 'hs8-later.jsonl'), 3);   // 也停够了：不然它两小时后才到期，后面的计时器测试会一直等它
 clearPend();
 memo(['history', '--scan']);
 memo(['handoff', '--scan']);
@@ -532,6 +539,29 @@ const k28 = spawnSync(process.execPath, [HOOK], {
   input: JSON.stringify({ prompt: '继续上次的导出功能改造，接着往下做', session_id: 'hook-s28', cwd: PROJ }), encoding: 'utf8', cwd: REPO });
 const ms28 = Date.now() - t28;
 ok('H28 经验召回卡住：hook 在预算内结束，交接点照样注入', /【最近进展/.test(k28.stdout) && ms28 < 6000 && k28.status === 0, `${ms28}ms，输出 ${String(k28.stdout).length} 字`);
+
+// ---- H29 审核失败一次（交接点第三稿复核 S1）：会话已经处理完、交接点还在待审 —— 没有任何新事件，计时器也要回来再审，最后进 facts
+clearPend();
+fs.writeFileSync(MODE, 'review-fail-once');
+const CF10 = path.join(CT, 'hs10.jsonl');
+fs.writeFileSync(CF10, claudeTurn('HS10', '把配置加载改成按需', 'cfg.ts'));
+almostDue(CF10, 2);
+const t29 = await runTimer();
+fs.writeFileSync(MODE, 'accept');
+ok('H29 审核失败一次：没有新事件，计时器照样回来重审，最后进 facts、待审清空', fs.existsSync(path.join(HOME, 'review-failed-once'))
+  && factsOf('claude').filter((r) => r.session === 'HS10').length === 1 && ho().filter((c) => c.session === 'HS10').length === 0 && t29.code === 0,
+  `facts ${factsOf('claude').filter((r) => r.session === 'HS10').length}；待审 ${ho().filter((c) => c.session === 'HS10').length}；计时器 ${t29.ms}ms`);
+
+// ---- H30 积压多、每轮都在推进（复核 G1）：不当成「连续没进展」放弃
+for (let k = 11; k <= 17; k++) {
+  const f = path.join(CT, `hs${k}.jsonl`);
+  fs.writeFileSync(f, claudeTurn(`HS${k}`, `积压的第 ${k} 件事：清理旧日志`, `old${k}.ts`));
+  age(f, 3);
+}
+const t30 = await runTimer({ AGENTMEM_HANDOFF_MAX: '1' });
+const done30 = factsOf('claude').filter((r) => /^HS1[1-7]$/.test(r.session)).length;
+ok('H30 每轮只能做一条、积压 7 条：每轮都有进展，计时器一直做完，不在第 6 轮放弃', done30 === 7 && !/连续 6 次跑完没有进展/.test(autoLog()) && t30.code === 0,
+  `facts ${done30}/7；计时器 ${t30.ms}ms`);
 
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (results.every((r) => r.pass)) fs.rmSync(HOME, { recursive: true, force: true });
