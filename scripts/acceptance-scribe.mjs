@@ -1432,6 +1432,8 @@ const srv = http.createServer((req, res) => {
     if (mode === '401partial') { res.writeHead(401); res.end('bad key=%' + Buffer.from(k)[0].toString(16) + k.slice(1)); return; }
     if (mode === '401uescUP') { res.writeHead(401); res.end('{"error":"bad key ' + [...k].map((c) => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0').toUpperCase()).join('') + '"}'); return; }
     if (mode === '401bearerq') { res.writeHead(401); res.end('upstream rejected Bearer "upstreamquoted0987654321" for you'); return; }
+    if (mode === '401bearerjq') { res.writeHead(401); res.end(JSON.stringify({ error: 'Bearer "upstreamjsonq0987654321"' })); return; }
+    if (mode === '401nearkey') { res.writeHead(401); res.end('bad key ' + k.slice(0, -1) + 'Y'); return; }
     if (mode === 'truncated') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ choices: [{ message: { content: '{"accept":true,"reason":"忠实' }, finish_reason: 'length' }] }));
@@ -1493,6 +1495,8 @@ const uescUP29 = [...KEY29].map((c) => '\\u' + c.charCodeAt(0).toString(16).padS
 const forms29 = {
   '401raw': [KEY29], '401other': ['upstreamtoken0987654321'], '401pct': [pct29, KEY29], '401uesc': [uesc29, KEY29], '401prefix': [KEY29.slice(0, 8)],
   '401pctUP': [pct29.toUpperCase()], '401pctmix': [pctMix29], '401partial': [KEY29.slice(1)], '401uescUP': [uescUP29], '401bearerq': ['upstreamquoted0987654321'],
+  // 第二十三轮复核：JSON 里转义过的引号 \" 包着的 Bearer 令牌原来漏
+  '401bearerjq': ['upstreamjsonq0987654321'],
 };
 const c2fail = [];
 for (const [mode, bad] of Object.entries(forms29)) {
@@ -1508,6 +1512,18 @@ for (const [mode, bad] of Object.entries(forms29)) {
   if (!/HTTP 401/.test(rr.stderr) || bad.some((b) => out.includes(b))) c2fail.push(`${mode}：${rr.stderr.replace(/\s+/g, ' ').slice(0, 100)}`);
 }
 const c2v7 = c2fail.length === 0;
+// (c3) 超长密钥（8192 字符）：按字符建的正则会把栈撑爆、错误里带着整个正则能还原密钥（第二十三轮复核 P3）——
+//      原样回显时抹掉；回显一个只差最后一个字的串时（最容易让正则回溯到底）也不能吐出正则或栈溢出
+const LONG29 = `${'K'.repeat(8191)}Z`;
+const long29 = {};
+for (const mode of ['401raw', '401nearkey']) {
+  fs.writeFileSync(FAKE_MODE, mode, 'utf8');
+  const d = spawnSync(process.execPath, [path.join(REPO, 'bin', 'llm-api.mjs'), '--base', `http://127.0.0.1:${fakePort}`, '--key-env', 'DEEPSEEK_API_KEY', '--model', 'x'],
+    { input: '你好', env: { ...process.env, DEEPSEEK_API_KEY: LONG29 }, encoding: 'utf8' });
+  long29[mode] = `${d.stdout}${d.stderr}`;
+}
+const c3v7 = !long29['401raw'].includes(LONG29) && /HTTP 401/.test(long29['401raw']) && !/%4b\||Maximum call stack|stack overflow/i.test(long29['401nearkey'])
+  && long29['401nearkey'].length < 5000;
 // (d) 回答到上限被截断（finish_reason=length）：按运行失败算，半截的判词不能当结论
 fs.writeFileSync(FAKE_MODE, 'truncated', 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
@@ -1531,9 +1547,9 @@ fakeProc.kill();
 fs.writeFileSync(cfgPath, goodCfg, 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
 ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
-  a29v7 && b29v7 && c29v7 && c2v7 && d29v7 && e29v7 && !leaked,
+  a29v7 && b29v7 && c29v7 && c2v7 && c3v7 && d29v7 && e29v7 && !leaked,
   `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
-  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 十种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(d) 回答被截断按失败算=${d29v7}；`
+  + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 十一种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(c3) 超长密钥不撑爆脱敏=${c3v7}（原样回显 ${long29['401raw'].length} 字、近似回显 ${long29['401nearkey'].length} 字）；(d) 回答被截断按失败算=${d29v7}；`
   + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；输出和请求体里都没有密钥=${!leaked}；`
   + `stderr(c)：${r29v7c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 

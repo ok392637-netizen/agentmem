@@ -35,12 +35,28 @@ const keyPattern = (k) => new RegExp([...k].map((c) => {
   const u = `\\\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`;
   return `(?:${reEsc(c)}|${pct}|${u})`;
 }).join(''), 'gi');
-// 抹掉这次用的密钥（各种写法）和任何 Bearer 凭据（带不带引号都算；密钥太短时不按原文抹，免得把正常文字抹成一片）。
+// 超长的密钥不按字符建正则：几千个字符的分支会把正则引擎的栈撑爆，Node 抛出来的错误里带着整个正则，能还原出密钥
+// （第二十三轮复核 P3：8192 字符的 key 实测溢出）。这种长度只认几种整串写法（原文、%xx、\uXXXX 的大小写），按字面替换
+const KEY_PATTERN_MAX = 512;
+const keyForms = (k) => {
+  const pct = [...Buffer.from(k, 'utf8')].map((b) => `%${b.toString(16).padStart(2, '0')}`).join('');
+  const u = [...k].map((c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`).join('');
+  return [...new Set([k, encodeURIComponent(k), pct, pct.toUpperCase(), u, u.replace(/[0-9a-f]{4}/g, (h) => h.toUpperCase())])]
+    .sort((a, b) => b.length - a.length);
+};
+// 抹掉这次用的密钥（各种写法）和任何 Bearer 凭据（带不带引号都算，JSON 里转义过的引号 \" 也算 —— 第二十三轮复核 P2；
+// 密钥太短时不按原文抹，免得把正常文字抹成一片）。
 // **必须在截短之前调用**：先截短的话，密钥被截断点切开，剩下的半截就认不出来了（第二十一轮复核实测）。
+// 脱敏自己出错时整段不要，绝不把原文或正则原样吐出去。
 const scrub = (t) => {
-  let s = String(t);
-  if (key.length >= 8) s = s.replace(keyPattern(key), '[REDACTED]');
-  return s.replace(/Bearer\s+["']?[A-Za-z0-9._~+/=-]+["']?/gi, 'Bearer [REDACTED]');
+  try {
+    let s = String(t);
+    if (key.length > KEY_PATTERN_MAX) for (const f of keyForms(key)) s = s.split(f).join('[REDACTED]');
+    else if (key.length >= 8) s = s.replace(keyPattern(key), '[REDACTED]');
+    return s.replace(/Bearer\s+(?:\\?["'])?[A-Za-z0-9._~+/=-]+(?:\\?["'])?/gi, 'Bearer [REDACTED]');
+  } catch {
+    return '[REDACTED：这段输出脱敏时出错，整段省略]';
+  }
 };
 
 async function main() {

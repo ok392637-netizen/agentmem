@@ -158,14 +158,18 @@ function openIndex() {
 function backfillForgotten(db) {
   if (db.prepare("SELECT v FROM meta WHERE k='forgotten-backfill'").get()) return;
   const ids = [];
+  // 只有「日志目录不存在」算没有墓碑；列出来的文件读不了（哪怕是读的时候刚好不见了）就这次不标完成，下次再补
+  // （第二十三轮复核 P1：原来任何 ENOENT 都当没事、照样标完成，漏读的那个文件里的墓碑就永远补不上了）
+  let names;
+  try { names = fs.readdirSync(LOG_DIR); } catch (e) { if (e.code !== 'ENOENT') return; names = []; }
   try {
-    for (const f of fs.readdirSync(LOG_DIR)) {
+    for (const f of names) {
       if (!f.endsWith('.jsonl')) continue;
       for (const line of completeLines(fs.readFileSync(path.join(LOG_DIR, f), 'utf8'))) {
         try { const r = JSON.parse(line); if (r && r.forget) ids.push(String(r.forget)); } catch { /* 坏行跳过 */ }
       }
     }
-  } catch (e) { if (e.code !== 'ENOENT') return; }
+  } catch { return; }
   db.transaction(() => {
     for (const id of ids) {
       db.prepare('INSERT OR IGNORE INTO forgotten(id) VALUES (?)').run(id);
