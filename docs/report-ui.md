@@ -66,7 +66,7 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 | history | `=== 15/15 通过 ===` |
 | chain | `=== 25/25 通过 ===` |
 | detach | `=== 5/5 通过 ===` |
-| scribe | `测试数据目录（未删，可查看）：<temp-dir>/agentmem-scribe`；汇总 `=== 72/72 通过 ===` |
+| scribe | `测试数据目录（未删，可查看）：<临时目录>`；汇总 `=== 72/72 通过 ===` |
 | handoff | `=== 31/31 通过 ===` |
 | ui | `UI 验收：46/46 通过。` |
 
@@ -98,5 +98,5 @@ W1–W9 用日志和 CLI recall/facts/pending 交叉核对写操作；W8 证明�
 
 ## 工作区约束
 
-只改 ~/dev/agentmem-ui，未暂存/commit。package.json、package-lock.json、仓库配置和旧验收未改，无新增 npm 依赖。edits/zstdframes/redact、其他 design 文档未改，chain 原行为保持。源码未引入 BOM；原文件备份在 .omx/ui-backups/*.bak.20261021，前端备份日期 20261022。
+只改 ui 工作区，未暂存/commit。package.json、package-lock.json、仓库配置和旧验收未改，无新增 npm 依赖。edits/zstdframes/redact、其他 design 文档未改，chain 原行为保持。源码未引入 BOM；原文件备份在 .omx/ui-backups/*.bak.20261021，前端备份日期 20261022。
 
