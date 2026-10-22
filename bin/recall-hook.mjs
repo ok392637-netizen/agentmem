@@ -54,7 +54,14 @@ const CLI = path.join(import.meta.dirname, 'memo.mjs');
 const RR_MIN = 2.5;
 const MIN_PROMPT_CHARS = 12;   // 「好」「继续」「对」这类不查
 const MAX_INJECT = 2;
+const MAX_HANDOFF = 2;          // 交接点最多附几条（来自不同会话）
 const MARK_TTL_MS = 7 * 24 * 3600 * 1000;
+// 整个 hook 的时间预算：宿主给的上限 claude 10 秒、codex 15 秒，超时直接杀掉、什么也不注入。
+// 原来先做经验召回（最多等 60 秒）再查交接点（20 秒），经验那步慢一点，交接点就永远轮不到（交接点复核第二稿 G）。
+// 现在先查交接点（只读全文表、不加载模型，很快），经验召回用剩下的时间。
+const BUDGET_MS = Number(process.env.AGENTMEM_HOOK_BUDGET_MS) > 0 ? Number(process.env.AGENTMEM_HOOK_BUDGET_MS) : 8000;
+const T0 = Date.now();
+const left = () => Math.max(0, BUDGET_MS - (Date.now() - T0));
 
 const quit = () => process.exit(0);   // 永远 0：见文件头第 3 条
 
@@ -85,7 +92,12 @@ try {
     `${new Date().toISOString()}  sid=${sid || '(无)'}  len=${prompt.length}  ${prompt.slice(0, 60).replace(/\s+/g, ' ')}\n`, 'utf8');
 } catch { /* 日志写不了也不能挡路 */ }
 
-if (prompt.length < MIN_PROMPT_CHARS) quit();
+// 交接意图（docs/design-session-facts.md 第二稿）：提示里有这些词才附交接点。短提示也算 ——
+// 「继续」两个字就是最典型的交接意图，所以这个判断不能放在「少于 12 字不查」后面。
+const HANDOFF_INTENT = /继续|接着|上次|做到哪|进度|还剩|下一步|接手|continue|resume|where were we|pick up where/i;
+const wantHandoff = HANDOFF_INTENT.test(prompt);
+const wantMemory = prompt.length >= MIN_PROMPT_CHARS;
+if (!wantHandoff && !wantMemory) quit();
 
 // ---- 防自我触发
 // scribe/review 是用 `claude -p` 和 dsh 调模型的，而那两个 CLI 会**照常触发
@@ -93,7 +105,7 @@ if (prompt.length < MIN_PROMPT_CHARS) quit();
 // 每次 scribe 都白加载一次 e5 模型（~1 秒），还把 scribe 的 prompt 当成用户提问
 // 写进会话标记。实测抓到过：标记文件里躺着「你是记忆记录员。判断下面这段…」。
 // 注入的上下文块自己也会再经过一次，一并挡掉。
-const SELF = ['【相关记忆', '你是记忆记录员', '你是记忆审核员', '你刚才给的引证'];
+const SELF = ['【相关记忆', '【最近进展', '你是记忆记录员', '你是记忆审核员', '你刚才给的引证', '你是交接记录员', '你是交接点的审核员'];
 if (SELF.some((m) => prompt.startsWith(m))) quit();
 
 try {
@@ -105,31 +117,48 @@ try {
     try { if (now - fs.statSync(p).mtimeMs > MARK_TTL_MS) fs.rmSync(p, { force: true }); } catch { /* 跳过 */ }
   }
 
-  if (sid) {
-    const mark = path.join(MARK_DIR, `${sid.replace(/[^\w-]/g, '_')}.txt`);
-    // **先占位再查**：查询要 1 秒，这期间若同一会话又触发一次，
-    // 后来者看到标记就走，不会并发跑两次模型。
+  // **先占位再查**：查询要 1 秒，这期间若同一会话又触发一次，后来者看到标记就走，不会并发跑两次模型。
+  // 经验召回和交接点各用各的标记：一边用掉了这个会话的那一次，不能顺带把另一边也占掉。
+  const claim = (tag) => {
+    if (!sid) return true;
     try {
-      fs.writeFileSync(mark, prompt.slice(0, 200), { flag: 'wx' });
-    } catch {
-      quit();   // 已存在 = 本会话召回过了
-    }
+      fs.writeFileSync(path.join(MARK_DIR, `${tag}${sid.replace(/[^\w-]/g, '_')}.txt`), prompt.slice(0, 200), { flag: 'wx' });
+      return true;
+    } catch { return false; }   // 已存在 = 本会话做过了
+  };
+
+  let handoffs = [];
+  // 交接点：当前仓库最近 14 天、来自不同会话的最新 MAX_HANDOFF 条。只读事实表、不加载 e5 模型，很快。
+  if (wantHandoff && claim('handoff-')) {
+    try {
+      const cwd = String(hook.cwd || process.cwd());
+      const since = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString();
+      // --distinct-session：CLI 先按（agent、会话）去重再截条数（原来这里先取 20 条再去重，前 20 条同一个会话时第二个会话就丢了）
+      const fo = execFileSync(process.execPath, [CLI, 'recall', '--facts', '--repo', cwd, '--since', since, '--limit', String(MAX_HANDOFF), '--distinct-session', '--json'], {
+        env: { ...process.env, AGENTMEM_AGENT: AGENT }, encoding: 'utf8', timeout: Math.max(1, Math.min(3000, left() - 300)), stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      handoffs = JSON.parse(fo.trim().split('\n').pop() || '[]').slice(0, MAX_HANDOFF);
+    } catch { handoffs = []; }
+  }
+  let rows = [];
+  if (wantMemory && claim('')) {
+    try {
+      const out = execFileSync(process.execPath, [CLI, 'recall', prompt, '--limit', '5', '--json'], {
+        env: { ...process.env, AGENTMEM_AGENT: AGENT },
+        encoding: 'utf8',
+        timeout: Math.max(1, left() - 300),   // 用剩下的预算（见 BUDGET_MS）
+        maxBuffer: 8 * 1024 * 1024,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      rows = JSON.parse(out.trim().split('\n').pop() || '[]')
+        // rr === null 表示压根没跑精排（粗筛就没到线）→ 不注入。
+        // 不退回余弦：余弦分不开，退回去等于把刚修掉的问题放回来。
+        .filter((r) => typeof r.rr === 'number' && r.rr > RR_MIN)
+        .slice(0, MAX_INJECT);
+    } catch { rows = []; }   // 经验召回失败不能连带交接点
   }
 
-  const out = execFileSync(process.execPath, [CLI, 'recall', prompt, '--limit', '5', '--json'], {
-    env: { ...process.env, AGENTMEM_AGENT: AGENT },
-    encoding: 'utf8',
-    timeout: 60000,
-    maxBuffer: 8 * 1024 * 1024,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
-  const rows = JSON.parse(out.trim().split('\n').pop() || '[]')
-    // rr === null 表示压根没跑精排（粗筛就没到线）→ 不注入。
-    // 不退回余弦：余弦分不开，退回去等于把刚修掉的问题放回来。
-    .filter((r) => typeof r.rr === 'number' && r.rr > RR_MIN)
-    .slice(0, MAX_INJECT);
-  if (!rows.length) quit();
+  if (!rows.length && !handoffs.length) quit();
 
   const body = rows.map((r) => {
     const when = String(r.ts || '').slice(0, 10);
@@ -137,8 +166,13 @@ try {
     return `· [${r.agent} ${when}] ${r.title}\n  ${text}`;
   }).join('\n');
 
-  const text = `【相关记忆 —— 来自 agentmem，本会话只注入这一次】\n${body}\n`
-    + `（这些是过去踩过的坑/做过的决定，不一定适用当前任务；需要更多用 \`memo recall <词>\`。）`;
+  const hbody = handoffs.map((h) => `· [${h.agent} ${String(h.ts || '').slice(0, 10)}]\n${String(h.text || '').slice(0, 600).replace(/^/gm, '  ')}`).join('\n');
+  const text = [
+    rows.length ? `【相关记忆 —— 来自 agentmem，本会话只注入这一次】\n${body}\n`
+      + '（这些是过去踩过的坑/做过的决定，不一定适用当前任务；需要更多用 `memo recall <词>`。）' : '',
+    handoffs.length ? `【最近进展 —— 这个仓库最近的交接点，来自会话记录的说法，未必是最新状态】\n${hbody}\n`
+      + '（更多用 `memo recall --facts`；改动细节用 `memo history <文件>`。）' : '',
+  ].filter(Boolean).join('\n\n');
 
   // **不同 agent 的注入契约不一样，形状给错就静默无效。**
   // claude：hookSpecificOutput.additionalContext

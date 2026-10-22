@@ -190,7 +190,8 @@ log(`[环境] ${NET_VARS.map((k) => {
   return /PROXY$/.test(k) && k !== 'NO_PROXY' ? `${k}=${v.replace(/\/\/[^@/]*@/, '//')}` : `${k}=有`;
 }).join(' ')} DEEPSEEK_API_KEY=${process.env.DEEPSEEK_API_KEY ? '有' : '无'}`);
 // history --scan 排在最前：它不叫模型、每轮最多 5 分钟、用自己的锁（见 lib/chain.mjs），不耽误后面两步
-for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['review']]) {
+// handoff --scan 排在 scribe 之后、review 之前：它查修改历史的索引（history 先跑），写出的交接点这一轮就能审
+for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['handoff', '--scan'], ['review']]) {
   const t0 = Date.now();
   try {
     // spawnSync 而不是 execFileSync：后者成功时**只给 stdout**，stderr 直接丢掉。
@@ -232,6 +233,22 @@ for (const [step, ...stepArgs] of [['history', '--scan'], ['scribe'], ['review']
     // 一步失败不拖累另一步，也绝不让 hook 非零退出 —— 记忆系统不该能弄坏会话收尾。
     log(`[${step}] 失败 ${Math.round((Date.now() - t0) / 1000)}s: ${String(e && e.message).split('\n')[0]}`);
   }
+}
+
+// 交接点的到期计时器：还有没停够 2 小时的会话，就起一个（已经有一个在跑它会自己让路），到点回来写交接点。
+// 计时器自己起的 auto 不再起：它跑完会接着看下一个到期的（见 bin/handoff-timer.mjs）
+if (VIA !== 'timer') {
+  try {
+    const { nextDue } = await import('../lib/handoff.mjs');
+    const due = nextDue(ROOT);
+    if (due !== null) {
+      const timer = spawn(process.execPath, [path.join(import.meta.dirname, 'handoff-timer.mjs'), '--home', ROOT], {
+        detached: true, stdio: 'ignore', windowsHide: true, env: process.env,
+      });
+      timer.unref();
+      log(`[timer] 最早 ${new Date(due).toISOString().replace('T', ' ').slice(0, 19)} 有会话停够 2 小时，已起计时器`);
+    }
+  } catch (e) { log(`[timer] 起不了计时器：${String(e && e.message).split('\n')[0]}`); }
 }
 
 // 日志超过 1MB 就截掉前半，避免无人看管地长成几百兆。
