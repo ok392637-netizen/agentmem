@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>agentmem · 本机记忆库</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <nav class="nav" aria-label="主导航">
+      <div class="brand"><strong>agentmem</strong><span>本机记忆库</span></div>
+      <div class="nav-items" id="nav-items">
+        <button type="button" data-page="memories" aria-current="page"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 13l9 5 9-5"/></svg><span>记忆</span><span class="nav-count" id="memory-count"></span></button>
+        <button type="button" data-page="handoffs"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h5l1.5 3h5L16 13h5M5 5h14l2 8v6H3v-6l2-8Z"/></svg><span>交接点</span></button>
+        <button type="button" data-page="pending"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9M12 7v5l3 2"/></svg><span>待审</span><span class="nav-count" id="pending-count"></span></button>
+        <button type="button" data-page="presence"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 20a6.5 6.5 0 0 0-2.5-5.1"/></svg><span>在线</span><span class="nav-count" id="presence-count"></span></button>
+        <button type="button" data-page="history"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2"/></svg><span>修改历史</span></button>
+      </div>
+      <div class="local-note"><span class="live-dot" aria-hidden="true"></span><span>只在本机 <span id="local-address" class="mono"></span></span></div>
+    </nav>
+    <main class="main">
+      <header class="toolbar"><div><h1 id="page-title">记忆</h1><p id="page-subtitle"></p></div><div class="toolbar-actions" id="toolbar-actions"></div></header>
+      <div id="auth-warning" class="auth-warning" hidden></div>
+      <div id="collision" class="collision" hidden></div>
+      <div id="flash" class="flash" role="status" aria-live="polite" hidden></div>
+      <div id="controls" class="controls"></div>
+      <div id="workspace" class="workspace" aria-live="polite"></div>
+    </main>
+  </div>
+</body>
+</html>

@@ -1,0 +1,529 @@
+// memo ui 验收：真实 CLI 起服务，所有数据和会话夹具只在临时 HOME 内。
+import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import http from 'node:http';
+import { pathToFileURL } from 'node:url';
+
+const REPO = path.resolve(import.meta.dirname, '..');
+const CLI = path.join(REPO, 'bin', 'memo.mjs');
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-ui-'));
+const CACHE = path.join(HOME, 'model-cache');
+const SOURCES = path.join(HOME, 'sessions');
+fs.mkdirSync(CACHE, { recursive: true });
+fs.mkdirSync(SOURCES, { recursive: true });
+// 现有检索每次都加载 130MB 模型；这里让 CLI 和 UI 同时使用临时确定性桩，验证同一路检索代码和排序。
+const MODEL_STUB = path.join(HOME, 'model-stub.mjs');
+const MODEL_LOADER = path.join(HOME, 'model-loader.mjs');
+fs.writeFileSync(MODEL_STUB, `
+import fs from 'node:fs';
+import path from 'node:path';
+export const env = {};
+export async function pipeline() {
+  return async text => {
+    const words = String(text).replace(/^(query|passage): /, '');
+    // 两个 HTTP 请求都完成入口检查后，才允许验收切换数据目录链接。
+    if (words === 'BOUNDARY_GATE_Q1') {
+      const gate = path.join(process.env.AGENTMEM_HOME, 'ui-boundary-gate');
+      fs.writeFileSync(gate + '.ready', '1');
+      const deadline = Date.now() + 15000;
+      while (!fs.existsSync(gate + '.release') && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
+      if (!fs.existsSync(gate + '.release')) throw new Error('边界验收 gate 超时');
+    }
+    const v = new Float32Array(32);
+    for (let i = 0; i < words.length - 1; i++) {
+      const h = ((words.charCodeAt(i) * 131 + words.charCodeAt(i + 1)) >>> 0) % v.length;
+      v[h] += 1;
+    }
+    const norm = Math.hypot(...v) || 1;
+    return { data: v.map(x => x / norm) };
+  };
+}
+export const AutoTokenizer = { from_pretrained: async () => { throw new Error('验收不加载精排模型'); } };
+export const AutoModelForSequenceClassification = AutoTokenizer;
+`);
+fs.writeFileSync(MODEL_LOADER, `
+import { registerHooks } from 'node:module';
+registerHooks({ resolve(specifier, context, nextResolve) {
+  if (specifier === '@huggingface/transformers') return { url: ${JSON.stringify(pathToFileURL(MODEL_STUB).href)}, shortCircuit: true };
+  return nextResolve(specifier, context);
+} });
+`);
+const ENV = {
+  ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: '', AGENTMEM_MODEL_CACHE: CACHE,
+  AGENTMEM_HISTORY_SOURCES: JSON.stringify({ claude: [SOURCES] }),
+  NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(MODEL_LOADER).href}`].filter(Boolean).join(' '),
+};
+const results = [];
+function ok(name, pass, detail = '') {
+  results.push({ name, pass: !!pass });
+  console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${detail}` : ''}`);
+}
+function cli(args, agent = 'human') {
+  const r = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO, env: { ...ENV, AGENTMEM_AGENT: agent }, encoding: 'utf8' });
+  return { code: r.status, out: String(r.stdout), err: String(r.stderr) };
+}
+function lines(dir, agent) {
+  try { return fs.readFileSync(path.join(HOME, dir, `${agent}.jsonl`), 'utf8').split('\n').filter(Boolean).map(JSON.parse); }
+  catch { return []; }
+}
+function pending(cand) {
+  const dir = path.join(HOME, 'pending');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `${cand.id}.json`), `${JSON.stringify(cand)}\n`);
+}
+function availablePort() {
+  return new Promise((resolve, reject) => {
+    const s = net.createServer();
+    s.once('error', reject);
+    s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); });
+  });
+}
+const port = await availablePort();
+const base = `http://127.0.0.1:${port}`;
+const child = spawn(process.execPath, [CLI, 'ui', '--port', String(port), '--no-open'], {
+  cwd: REPO, env: ENV, stdio: ['ignore', 'pipe', 'pipe'],
+});
+let stdout = '', stderr = '';
+child.stdout.on('data', b => { stdout += b; });
+child.stderr.on('data', b => { stderr += b; });
+let started = false;
+for (let i = 0; i < 80; i++) {
+  if (child.exitCode !== null) break;
+  if (stdout.includes(`${base}/#t=`)) { started = true; break; }
+  await new Promise(resolve => setTimeout(resolve, 100));
+}
+const token = stdout.match(/#t=([^\s]+)/)?.[1] || '';
+ok('S1 只监听 127.0.0.1 并打印随机令牌地址', started && token.length >= 28,
+  `exit=${child.exitCode} url=${stdout.trim().slice(0, 90)} err=${stderr.trim().slice(0, 100)}`);
+
+async function req(url, { method = 'GET', body, headers = {}, tokenHeader = true } = {}) {
+  try {
+    const h = { ...headers };
+    if (tokenHeader) h['X-Agentmem-Token'] = token;
+    if (body !== undefined && !('Content-Type' in h)) h['Content-Type'] = 'application/json';
+    const r = await fetch(`${base}${url}`, { method, headers: h, body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
+    const raw = await r.text();
+    let data;
+    try { data = JSON.parse(raw); } catch { data = raw; }
+    return { status: r.status, headers: r.headers, data, raw };
+  } catch (e) { return { status: 0, headers: new Headers(), data: {}, raw: String(e) }; }
+}
+const post = (route, body, options) => req(route, { method: 'POST', body, ...options });
+function rawRequest(route, headers = {}) {
+  return new Promise(resolve => {
+    const r = http.request({ hostname: '127.0.0.1', port, path: route, method: 'GET', headers }, response => {
+      const chunks = [];
+      response.on('data', part => chunks.push(part));
+      response.on('end', () => resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    r.once('error', e => resolve({ status: 0, body: String(e) })); r.end();
+  });
+}
+if (started) {
+  // S1：对 ::1 的连接不应成功；监听地址由真实 TCP 行为确认。
+  let ipv6Rejected = false;
+  try { await fetch(`http://[::1]:${port}/`, { signal: AbortSignal.timeout(1000) }); } catch { ipv6Rejected = true; }
+  ok('S1 真实 TCP 不监听 ::1', ipv6Rejected);
+  const occupied = spawn(process.execPath, [CLI, 'ui', '--port', String(port), '--no-open'], {
+    cwd: REPO, env: ENV, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const occupiedExit = await Promise.race([
+    new Promise(resolve => occupied.once('exit', code => resolve(code))),
+    new Promise(resolve => setTimeout(() => { occupied.kill(); resolve(null); }, 2000)),
+  ]);
+  ok('S1 端口被占时退出而不换端口', occupiedExit !== null && occupiedExit !== 0);
+  const healthy = await req('/');
+  // S2：每个 API 都验 token，静态页无需 token；前端读 fragment 后必须清除地址栏。
+  const routes = ['/api/memories', '/api/memory?id=x', '/api/presence', '/api/handoffs', '/api/pending', '/api/history?path=x'];
+  const writes = ['/api/add', '/api/edit', '/api/forget', '/api/restore', '/api/undo-edit', '/api/review'];
+  const noToken = await Promise.all(routes.map(route => req(route, { tokenHeader: false })));
+  const badToken = await Promise.all(routes.flatMap(route => [40, token.length].map(length =>
+    req(route, { headers: { 'X-Agentmem-Token': 'x'.repeat(length) }, tokenHeader: false }))));
+  const noTokenPost = await Promise.all(writes.map(route => post(route, {}, { tokenHeader: false })));
+  const front = await req('/app.js', { tokenHeader: false });
+  ok('S2 静态文件开放、读写 API 无/错 token 均 401、前端清 fragment',
+    healthy.status === 200 && front.status === 200 && noToken.every(x => x.status === 401) && badToken.every(x => x.status === 401)
+    && noTokenPost.every(x => x.status === 401) && /replaceState/.test(front.raw) && /location\.hash/.test(front.raw));
+  const serverSource = fs.readFileSync(path.join(REPO, 'lib', 'ui.mjs'), 'utf8');
+  ok('S2 令牌使用固定时间比较且长度错误也做等长比较',
+    /crypto\.timingSafeEqual\s*\(/.test(serverSource) && /Buffer\.alloc\s*\(\s*expected\.length\s*\)/.test(serverSource));
+  // S3：请求行的 Host 必须严格落在启动端口。
+  const wrongHost = await rawRequest('/api/memories', { Host: 'evil.example', 'X-Agentmem-Token': token });
+  const wrongPort = await rawRequest('/api/memories', { Host: '127.0.0.1:9', 'X-Agentmem-Token': token });
+  ok('S3 错 Host 和端口均 403', wrongHost.status === 403 && wrongPort.status === 403,
+    `Host=${wrongHost.status} ${wrongHost.body.slice(0, 80)}；port=${wrongPort.status} ${wrongPort.body.slice(0, 80)}`);
+  // S4：检查方法、类型、Origin、CORS，不能靠 token 放松写入条件。
+  const getWrite = await Promise.all(writes.map(route => req(route)));
+  const plain = await Promise.all(writes.map(route => post(route, '{}', { headers: { 'Content-Type': 'text/plain' } })));
+  const foreign = await Promise.all(writes.map(route => post(route, {}, { headers: { Origin: 'https://evil.example' } })));
+  const allowed = await req('/api/memories', { headers: { Origin: 'https://evil.example' } });
+  ok('S4 GET 写接口 405、非 JSON 415、跨源写 403、无 CORS',
+    getWrite.every(x => x.status === 405) && plain.every(x => x.status === 415) && foreign.every(x => x.status === 403)
+    && !allowed.headers.has('access-control-allow-origin'));
+  // S5：正文原样经 JSON 返回；脚本静态扫描禁止所有把数据当 HTML 解析的入口。
+  const injection = '<img src=x onerror=alert(1)><script>evil()</script>';
+  const addX = await post('/api/add', { title: 'HTML 文本', text: injection, type: 'note', tags: [] });
+  const gotX = addX.data?.record?.id ? await req(`/api/memory?id=${encodeURIComponent(addX.data.record.id)}`) : { data: {} };
+  const jsFiles = fs.existsSync(path.join(REPO, 'ui')) ? fs.readdirSync(path.join(REPO, 'ui')).filter(n => n.endsWith('.js')) : [];
+  const source = jsFiles.map(n => fs.readFileSync(path.join(REPO, 'ui', n), 'utf8')).join('\n');
+  const forbidden = /\b(?:innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|setHTML(?:Unsafe)?|DOMParser)\b|\bdocument\.write(?:ln)?\b|<[^>]+>\s*\$\{|\bhref\s*=\s*[^\n]*\$\{|\bsetAttribute\s*\(\s*['"]href['"]/;
+  ok('S5 不可信正文原样返回且 JS 无 HTML 解析 DOM 接口',
+    addX.status === 200 && gotX.data?.record?.text === injection && jsFiles.length > 0 && !forbidden.test(source)
+    && /textContent|createTextNode/.test(source));
+  // S6：头和静态资源共同证明 CSP 能生效。
+  const csp = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+  ok('S6 CSP、nosniff、no-referrer', healthy.headers.get('content-security-policy') === csp
+    && healthy.headers.get('x-content-type-options') === 'nosniff'
+    && healthy.headers.get('referrer-policy') === 'no-referrer'
+    && !/<script(?![^>]*\bsrc=)/i.test(healthy.raw) && !/\sstyle=/.test(healthy.raw));
+  // S7：改动 diff 内的口令不能从 API 泄露；夹具和 CLI 走同一段临时会话。
+  const historyFile = path.join(SOURCES, 'ui-history.jsonl');
+  const changed = path.join(HOME, 'sample.ts');
+  const t = new Date().toISOString();
+  fs.writeFileSync(historyFile, [
+    { type: 'user', sessionId: 'UI-H1', timestamp: t, cwd: HOME, origin: { kind: 'human' }, message: { role: 'user', content: '修改 sample.ts，token=SECRETFX123' } },
+    { type: 'assistant', sessionId: 'UI-H1', timestamp: t, cwd: HOME, message: { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_ui_1', name: 'Edit', input: { file_path: changed, old_string: 'a', new_string: 'token=SECRETFX123' } }] } },
+    { type: 'user', sessionId: 'UI-H1', timestamp: t, cwd: HOME, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_ui_1', is_error: false }] } },
+  ].map(x => JSON.stringify(x)).join('\n') + '\n');
+  cli(['history', '--scan']);
+  const history = await req(`/api/history?path=${encodeURIComponent(changed)}`);
+  const cliHistory = cli(['history', changed, '--diff']);
+  ok('S7 历史 API 仅返回脱敏 diff 且与 CLI 一致', history.status === 200
+    && history.data?.items?.length > 0 && !history.raw.includes('SECRETFX123')
+    && !cliHistory.out.includes('SECRETFX123') && /\[REDACTED\]/.test(history.raw));
+  const rawHistory = await req(`/api/history?path=${encodeURIComponent(changed)}&raw=1`);
+  ok('S7 历史 API 拒绝 raw 参数', rawHistory.status === 400 && !rawHistory.raw.includes('SECRETFX123'));
+  // S8：源会话在 HOME 内，UI 不得读取 HOME 外路径；静态路径穿越一律 404。
+  const traversal = await Promise.all(['/../package.json', '/%2e%2e/package.json', '/%2e%2e%2fpackage.json', '/..%5cpackage.json']
+    .map(rawRequest));
+  const external = await req(`/api/history?path=${encodeURIComponent(path.join(REPO, 'bin', 'memo.mjs'))}`);
+  ok('S8 路径穿越 404，历史不回源读取 HOME 外会话', traversal.every(x => x.status === 404)
+    && external.status === 200 && external.data?.items?.length === 0);
+  // 索引确实命中时把来源改成库外路径，验证 UI 会拒绝回源，而非只测试空结果。
+  const chainFile = path.join(HOME, 'chain', 'claude.jsonl');
+  let indexedOutside = { status: 0, data: {} };
+  if (fs.existsSync(chainFile)) {
+    const rows = fs.readFileSync(chainFile, 'utf8').split('\n').filter(Boolean).map(JSON.parse);
+    const row = rows.find(x => x.kind === 'call' && x.src?.file === historyFile);
+    if (row) {
+      row.src.file = path.join(REPO, 'docs', 'design-ui.md');
+      fs.writeFileSync(chainFile, rows.map(x => JSON.stringify(x)).join('\n') + '\n');
+      indexedOutside = await req(`/api/history?path=${encodeURIComponent(changed)}`);
+    }
+  }
+  ok('S8 索引命中但源会话在 HOME 外时拒绝回源', indexedOutside.status === 200
+    && indexedOutside.data?.items?.length > 0
+    && indexedOutside.data.items.every(x => /内容不可读/.test(x.diff) && !x.diff.includes('SECRETFX123')),
+  `status=${indexedOutside.status} items=${indexedOutside.data?.items?.length ?? 0} diff=${String(indexedOutside.data?.items?.[0]?.diff || '').slice(0, 80)}`);
+  // S9：日志只出现时间、动作、id；正文和编辑正文不得写 stderr。
+  const secretBody = 'BODYSECRET_UI_6fd00';
+  const logAdd = await post('/api/add', { title: '日志检查', text: secretBody, type: 'note', tags: [] });
+  await new Promise(resolve => setTimeout(resolve, 80));
+  ok('S9 写操作 stderr 单行审计且不含正文', logAdd.status === 200
+    && stderr.includes(String(logAdd.data?.record?.id || 'no-id')) && !stderr.includes(secretBody)
+    && /\d{4}-\d\d-\d\d.*\badd\b/.test(stderr));
+
+  // 写语义：交叉核对日志和 CLI 查询，不能只信 API 自报成功。
+  const add = await post('/api/add', { title: 'UI 新建验证', text: '验收正文', type: 'decision', tags: ['ui-test'] });
+  const first = add.data?.record;
+  const logAddFound = lines('log', 'human').find(r => r.id === first?.id);
+  ok('W1 新建完整入库，CLI recall 可见', add.status === 200 && first?.agent === 'human'
+    && logAddFound?.text === '验收正文' && cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(first?.id || 'no-id'));
+  const edit = first?.id ? await post('/api/edit', { id: first.id, title: 'UI 编辑验证', text: '改后正文', type: 'decision', tags: ['ui-test'] }) : { data: {} };
+  const editRows = lines('log', 'human');
+  const second = edit.data?.record;
+  const old = first?.id ? await req(`/api/memory?id=${first.id}`) : { data: {} };
+  ok('W2 编辑先追加新记录再墓碑旧 id，旧详情查不到', edit.status === 200 && second?.id && second.id !== first.id
+    && edit.data?.previousId === first.id && second.tags?.includes(`edited-from:${first.id}`)
+    && editRows.findIndex(r => r.id === second.id) < editRows.findIndex(r => r.forget === first.id)
+    && old.data?.forgotten === true && cli(['recall', 'UI 编辑验证', '--json', '--no-rerank']).out.includes(second.id));
+  const undoEdit = second?.id ? await post('/api/undo-edit', { id: second.id, previousId: first.id }) : { data: {} };
+  ok('W3 撤销编辑追加恢复记录并忘记编辑后记录', undoEdit.status === 200 && undoEdit.data?.record?.id !== first?.id
+    && lines('log', 'human').some(r => r.forget === second?.id)
+    && cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(undoEdit.data?.record?.id || 'no-id'));
+  const target = undoEdit.data?.record?.id;
+  const forget = target ? await post('/api/forget', { id: target, reason: '验收忘记' }) : { data: {} };
+  ok('W4 忘记用墓碑，CLI recall 不再见 id', forget.status === 200 && lines('log', 'human').some(r => r.forget === target)
+    && !cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(target || 'no-id'));
+  const restore = target ? await post('/api/restore', { id: target }) : { data: {} };
+  ok('W5 恢复用新 id，CLI 可召回', restore.status === 200 && restore.data?.record?.id !== target
+    && restore.data?.record?.tags?.includes(`restored-from:${target}`)
+    && cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(restore.data?.record?.id || 'no-id'));
+
+  const candidate = (id, kind, title) => {
+    const quote = `${title} 的原会话引证`;
+    const common = {
+      id, ts: new Date().toISOString(), agent: 'claude', model: 'stub', source: path.basename(historyFile),
+      sourceFile: historyFile, window: [0, 3], windowSha: crypto.createHash('sha256').update(fs.readFileSync(historyFile)).digest('hex'),
+      quotes: [quote], quoteFormat: 'source-span-v4', modelQuotes: [quote], excerpt: quote,
+    };
+    return kind === 'handoff' ? {
+      ...common, kind, scannedAt: new Date().toISOString(), session: 'UI-H1', cwd: HOME, repo: HOME,
+      title, done: `${title} 已做`, open: '', next: '继续',
+      files: [{ path: changed, ops: ['edit'], status: 'ok', statuses: ['ok'] }],
+    } : { ...common, type: 'fact', title, text: `${title} 正文` };
+  };
+  const accepted = candidate(crypto.randomUUID(), 'experience', 'UI 审核通过');
+  const rejected = candidate(crypto.randomUUID(), 'experience', 'UI 审核驳回');
+  const handoff = candidate(crypto.randomUUID(), 'handoff', 'UI 交接通过');
+  pending(accepted); pending(rejected); pending(handoff);
+  const pendView = await req('/api/pending');
+  ok('W6 待审列表与 CLI pending 同源且保留真实引证和文件结构', pendView.status === 200
+    && [accepted, rejected, handoff].every(c => pendView.data?.items?.some(x => x.id === c.id
+      && JSON.stringify(x.window) === JSON.stringify(c.window) && JSON.stringify(x.quotes) === JSON.stringify(c.quotes)))
+    && JSON.stringify(pendView.data?.items?.find(x => x.id === handoff.id)?.files) === JSON.stringify(handoff.files)
+    && cli(['pending']).out.includes(accepted.title));
+  const approve = await post('/api/review', { id: accepted.id, decision: 'approve', reason: '' });
+  const reject = await post('/api/review', { id: rejected.id, decision: 'reject', reason: '引用不足' });
+  const approveH = await post('/api/review', { id: handoff.id, decision: 'approve', reason: '' });
+  ok('W7 待审通过/驳回按 CLI review 提交到 log/facts/rejected', approve.status === 200 && reject.status === 200 && approveH.status === 200
+    && lines('log', 'claude').some(r => r.id === accepted.id) && lines('facts', 'claude').some(r => r.id === handoff.id)
+    && JSON.stringify(lines('facts', 'claude').find(r => r.id === handoff.id)?.files) === JSON.stringify(handoff.files)
+    && JSON.stringify(lines('facts', 'claude').find(r => r.id === handoff.id)?.quotes) === JSON.stringify(handoff.quotes)
+    && fs.existsSync(path.join(HOME, 'rejected', `${rejected.id}.json`))
+    && !fs.readdirSync(path.join(HOME, 'pending')).some(n => [accepted.id, rejected.id, handoff.id].some(id => n.includes(id))));
+  // writer 锁与 review 同一把：持锁时 API 必须明确拒绝，候选原地保留。
+  const locked = candidate(crypto.randomUUID(), 'experience', 'UI 锁冲突'); pending(locked);
+  const lockScript = path.join(HOME, 'hold-writer.mjs');
+  fs.writeFileSync(lockScript, `import { holdLock } from ${JSON.stringify(new URL('../lib/oslock.mjs', import.meta.url).href)}; const r = await holdLock(${JSON.stringify(HOME)}, 'writer'); if (!r.ok) process.exit(2); process.stdout.write('locked\\n'); setInterval(() => {}, 1000);`);
+  const holder = spawn(process.execPath, [lockScript], { stdio: ['ignore', 'pipe', 'pipe'], env: ENV });
+  const lockReady = await Promise.race([
+    new Promise(resolve => holder.stdout.once('data', () => resolve(true))),
+    new Promise(resolve => holder.once('exit', () => resolve(false))),
+    new Promise(resolve => setTimeout(() => resolve(false), 3000)),
+  ]);
+  const busy = await post('/api/review', { id: locked.id, decision: 'approve', reason: '' });
+  holder.kill();
+  await new Promise(resolve => holder.once('exit', resolve));
+  ok('W8 review writer 锁占用返回 409 且不吞候选', lockReady && busy.status === 409 && fs.existsSync(path.join(HOME, 'pending', `${locked.id}.json`)));
+  const afterLock = await post('/api/review', { id: locked.id, decision: 'approve', reason: '' });
+  const nextReview = candidate(crypto.randomUUID(), 'experience', 'UI 后续审核'); pending(nextReview);
+  const afterAgain = await post('/api/review', { id: nextReview.id, decision: 'approve', reason: '' });
+  ok('W8 writer 锁释放后可连续审核两条', afterLock.status === 200 && afterAgain.status === 200
+    && [locked, nextReview].every(c => lines('log', 'claude').some(r => r.id === c.id)));
+  const forgetH = await post('/api/forget', { id: handoff.id, reason: '验收' });
+  ok('W9 忘记交接点后 CLI facts 消失', forgetH.status === 200 && !cli(['recall', '--facts', '--repo', HOME, '--json']).out.includes(handoff.id));
+  const pageSeed = Array.from({ length: 55 }, (_, i) => ({ id: crypto.randomUUID(), ts: new Date(Date.now() - i * 1000).toISOString(), agent: 'claude', cwd: HOME,
+    type: 'note', title: `分页夹具 ${i}`, text: '', tags: [] }));
+  fs.mkdirSync(path.join(HOME, 'log'), { recursive: true });
+  fs.appendFileSync(path.join(HOME, 'log', 'claude.jsonl'), pageSeed.map(r => JSON.stringify(r)).join('\n') + '\n');
+  const page1 = await req('/api/memories?page=1'); const page2 = await req('/api/memories?page=2');
+  ok('R1 记忆按时间倒序每页 50 且类型、agent 计数可用', page1.status === 200 && page2.status === 200
+    && page1.data?.items?.length === 50 && page2.data?.total >= 55 && page2.data?.items?.some(x => x.id === pageSeed[54].id)
+    && page1.data?.pageSize === 50 && page1.data?.agents?.includes('claude'));
+  const q = await req(`/api/memories?q=${encodeURIComponent('UI 新建验证')}`);
+  const cliQ = cli(['recall', 'UI 新建验证', '--limit', '50', '--json', '--no-rerank']);
+  let cliIds = []; try { cliIds = JSON.parse(cliQ.out).map(x => x.id); } catch { /* 让断言报告失败 */ }
+  ok('R2 搜索与 CLI recall --json 返回同一批 id', q.status === 200 && Array.isArray(q.data?.items)
+    && q.data.items.map(x => x.id).join(',') === cliIds.join(','));
+  const whoA = cli(['who'], 'alpha'); const whoB = cli(['who'], 'beta');
+  const presence = await req('/api/presence');
+  ok('R3 在线/撞车与 CLI who 对应', whoA.code === 0 && whoB.out.includes('alpha')
+    && presence.status === 200 && presence.data?.items?.some(x => x.agent === 'alpha')
+    && presence.data?.collisions?.some(x => x.agents?.includes('alpha') && x.agents?.includes('beta')));
+  const handoffs = await req(`/api/handoffs?repo=${encodeURIComponent(HOME)}`);
+  ok('R4 交接列表与 CLI facts 对应且有覆盖信息', handoffs.status === 200 && Array.isArray(handoffs.data?.items)
+    && handoffs.data?.repo === HOME && handoffs.data?.coverage && cli(['recall', '--facts', '--repo', HOME]).code === 0);
+  ok('R5 历史结果与 CLI 记录数及 id 对应', history.status === 200 && history.data?.total === history.data?.items?.length
+    && history.data?.items?.every(x => cliHistory.out.includes(String(x.id).slice(0, 12))));
+  // S9：每种真实写操作都恰有一条可归属的审计行，正文只在库内。
+  const audits = stderr.split(/\r?\n/).filter(Boolean).flatMap(line => {
+    try { const x = JSON.parse(line); return x.operation ? [x] : []; } catch { return []; }
+  });
+  const expectedAudits = [
+    ['add', addX.data?.record?.id], ['add', logAdd.data?.record?.id], ['add', first?.id],
+    ['edit', second?.id], ['undo-edit', undoEdit.data?.record?.id],
+    ['forget', target], ['restore', restore.data?.record?.id],
+    ['review', accepted.id], ['review', rejected.id], ['review', handoff.id],
+    ['review', locked.id], ['review', locked.id], ['review', nextReview.id], ['forget', handoff.id],
+  ];
+  const expectedCounts = new Map();
+  for (const [operation, id] of expectedAudits) {
+    const key = `${operation}:${id}`;
+    expectedCounts.set(key, (expectedCounts.get(key) || 0) + 1);
+  }
+  ok('S9 每种写操作各记一行时间/操作/id 且不记正文', [...expectedCounts].every(([key, count]) =>
+    !key.endsWith(':undefined') && audits.filter(a => `${a.operation}:${a.id}` === key && /^\d{4}-\d\d-\d\dT/.test(a.time)).length === count)
+    && audits.length === expectedAudits.length
+    && !stderr.includes(secretBody) && !stderr.includes(injection) && !stderr.includes('改后正文')
+    && ['add', 'edit', 'forget', 'restore', 'undo-edit', 'review'].every(operation => audits.some(a => a.operation === operation)),
+  `审计 ${audits.length} 行，期望 ${expectedAudits.length} 组，操作 ${[...new Set(audits.map(a => a.operation))].join(',')}`);
+
+  // S8：q1 等模型、q2 已入检索队列后换库内目录链接；两条都必须拒绝库外数据。
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-ui-outside-'));
+  const outsideLog = path.join(outsideRoot, 'log');
+  fs.mkdirSync(outsideLog);
+  const outsideMarker = 'OUTSIDE_SYNTHETIC_CONTENT';
+  fs.writeFileSync(path.join(outsideLog, 'outside.jsonl'), `${JSON.stringify({
+    id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 'outside', cwd: outsideRoot,
+    type: 'note', title: outsideMarker, text: outsideMarker, tags: [],
+  })}\n`);
+  const gate = path.join(HOME, 'ui-boundary-gate');
+  const originalLog = path.join(HOME, 'log');
+  const safeLog = path.join(HOME, 'log-safe');
+  let gateReady = false, swapped = false, linkMade = false;
+  let response1 = { status: 0, raw: '' }, response2 = { status: 0, raw: '' };
+  let raceError = '';
+  try {
+    const firstQuery = req('/api/memories?q=BOUNDARY_GATE_Q1');
+    for (let i = 0; i < 200 && !fs.existsSync(`${gate}.ready`); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    gateReady = fs.existsSync(`${gate}.ready`);
+    if (!gateReady) throw new Error('q1 未进入临时模型等待点');
+    const secondQuery = req(`/api/memories?q=${outsideMarker}`);
+    await new Promise(resolve => setTimeout(resolve, 150));
+    // rename 目标明确落在本次 mkdtemp 的 HOME，原 log 留在同一 HOME 内待恢复。
+    if (path.dirname(originalLog) !== HOME || path.dirname(safeLog) !== HOME || fs.existsSync(safeLog)) throw new Error('临时 log 路径不安全');
+    fs.renameSync(originalLog, safeLog);
+    swapped = true;
+    fs.symlinkSync(outsideLog, originalLog, process.platform === 'win32' ? 'junction' : 'dir');
+    linkMade = true;
+    if (fs.realpathSync.native(originalLog).toLowerCase() !== fs.realpathSync.native(outsideLog).toLowerCase()) throw new Error('临时链接未指向夹具');
+    fs.writeFileSync(`${gate}.release`, '1');
+    [response1, response2] = await Promise.all([firstQuery, secondQuery]);
+  } catch (e) { raceError = String(e); }
+  finally {
+    fs.writeFileSync(`${gate}.release`, '1');
+    if (linkMade) {
+      if (!fs.lstatSync(originalLog).isSymbolicLink()
+        || fs.realpathSync.native(originalLog).toLowerCase() !== fs.realpathSync.native(outsideLog).toLowerCase()) {
+        throw new Error('临时链接不符，停止清理以免误删');
+      }
+      fs.unlinkSync(originalLog); // 仅移除自己建立的链接，不递归触及库外目标。
+    }
+    if (swapped) fs.renameSync(safeLog, originalLog);
+  }
+  ok('S8 排队中途库内 log 被换成库外链接，两请求均 403 且无库外正文',
+    gateReady && linkMade && response1.status === 403 && response2.status === 403
+    && !response1.raw.includes(outsideMarker) && !response2.raw.includes(outsideMarker),
+    `q1=${response1.status} q2=${response2.status} gate=${gateReady} 泄露=${response1.raw.includes(outsideMarker)}/${response2.raw.includes(outsideMarker)} ${raceError.slice(0, 100)}`);
+
+  // S8：绝对路径模型标识会让 UI 服务进程触碰库外文件，启动时就应拒绝。
+  const invalidModelPort = await availablePort();
+  const invalidModel = spawn(process.execPath, [CLI, 'ui', '--port', String(invalidModelPort), '--no-open'], {
+    cwd: REPO, env: { ...ENV, AGENTMEM_RERANK_MODEL: path.join(outsideRoot, 'absolute-model') },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let invalidOut = '', invalidErr = '';
+  invalidModel.stdout.on('data', b => { invalidOut += b; });
+  invalidModel.stderr.on('data', b => { invalidErr += b; });
+  const invalidExit = await Promise.race([
+    new Promise(resolve => invalidModel.once('exit', code => resolve(code))),
+    new Promise(resolve => setTimeout(() => resolve(null), 2000)),
+  ]);
+  if (invalidModel.exitCode === null) {
+    invalidModel.kill();
+    await new Promise(resolve => invalidModel.once('exit', resolve));
+  }
+  ok('S8 UI 拒绝绝对路径精排模型标识并非零退出', invalidExit !== null && invalidExit !== 0
+    && !invalidOut.includes('/#t='),
+  `exit=${invalidExit} url=${invalidOut.trim().slice(0, 80)} err=${invalidErr.trim().slice(0, 80)}`);
+
+  // 直接导入已安装依赖的纯校验工具（不经模型桩、不发网络请求），锁住底层“模型 ID 或本地路径”的分界。
+  const { isValidHfModelId } = await import(pathToFileURL(path.join(REPO,
+    'node_modules', '@huggingface', 'transformers', 'src', 'utils', 'hub', 'utils.js')).href);
+  const invalidIds = [
+    'owner/model--x', 'owner/model..x', 'owner/model.git', 'owner/model.ipynb',
+    'owner/model.', 'owner/model-', `owner/${'x'.repeat(97)}`,
+    '-owner/model', 'owner-/model', '.owner/model', 'owner./model',
+  ];
+  ok('S8 参数化模型夹具与已安装 transformers 的模型 ID 判定一致',
+    isValidHfModelId('Xenova/bge-reranker-base') && invalidIds.every(id => !isValidHfModelId(id)));
+  for (const modelId of invalidIds) {
+    const testPort = await availablePort();
+    const probe = spawn(process.execPath, [CLI, 'ui', '--port', String(testPort), '--no-open'], {
+      cwd: REPO, env: { ...ENV, AGENTMEM_RERANK_MODEL: modelId }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    let printed;
+    const printedUrl = new Promise(resolve => { printed = resolve; });
+    probe.stdout.on('data', b => { out += b; if (out.includes('/#t=')) printed({ kind: 'url' }); });
+    probe.stderr.on('data', b => { err += b; });
+    const exited = new Promise(resolve => probe.once('exit', code => resolve({ kind: 'exit', code })));
+    let timer;
+    const timedOut = new Promise(resolve => { timer = setTimeout(() => resolve({ kind: 'timeout' }), 2000); });
+    const outcome = await Promise.race([exited, printedUrl, timedOut]);
+    clearTimeout(timer);
+    if (probe.exitCode === null) { probe.kill(); await exited; }
+    ok(`S8 非法模型 ID 启动拒绝：${modelId.length > 40 ? 'owner/97字' : modelId}`,
+      !isValidHfModelId(modelId) && outcome.kind === 'exit' && outcome.code !== 0 && !out.includes('/#t='),
+      `依赖判定=${isValidHfModelId(modelId)} 退出=${outcome.kind === 'exit' ? outcome.code : outcome.kind} URL=${out.includes('/#t=')} ${err.trim().slice(0, 60)}`);
+  }
+
+  // 相对 HOME 仍是合法的临时库；只清理由本轮 mkdtemp 建在 worktree 内的目录。
+  const relativeHomeAbs = fs.mkdtempSync(path.join(REPO, 'agentmem-ui-relative-'));
+  const relativeHome = path.relative(REPO, relativeHomeAbs);
+  const relativePort = await availablePort();
+  const relativeService = spawn(process.execPath, [CLI, 'ui', '--port', String(relativePort), '--no-open'], {
+    cwd: REPO, env: { ...ENV, AGENTMEM_HOME: relativeHome, AGENTMEM_MODEL_CACHE: path.join(relativeHomeAbs, 'model-cache'),
+      AGENTMEM_HISTORY_SOURCES: JSON.stringify({ claude: [path.join(relativeHomeAbs, 'sessions')] }) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let relativeOut = '', relativeErr = '';
+  relativeService.stdout.on('data', b => { relativeOut += b; });
+  relativeService.stderr.on('data', b => { relativeErr += b; });
+  let relativeStatus = 0, relativeBoundaryStatus = 0, relativeLinkMade = false;
+  const relativeLink = path.join(relativeHomeAbs, 'boundary-link');
+  try {
+    for (let i = 0; i < 50 && !relativeOut.includes('/#t=') && relativeService.exitCode === null; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const relativeToken = relativeOut.match(/#t=([^\s]+)/)?.[1];
+    if (relativeToken) {
+      try {
+        const response = await fetch(`http://127.0.0.1:${relativePort}/api/memories`, {
+          headers: { 'X-Agentmem-Token': relativeToken }, signal: AbortSignal.timeout(3000),
+        });
+        relativeStatus = response.status;
+        if (relativeStatus === 200) {
+          fs.symlinkSync(outsideLog, relativeLink, process.platform === 'win32' ? 'junction' : 'dir');
+          relativeLinkMade = true;
+          const blocked = await fetch(`http://127.0.0.1:${relativePort}/api/memories`, {
+            headers: { 'X-Agentmem-Token': relativeToken }, signal: AbortSignal.timeout(3000),
+          });
+          relativeBoundaryStatus = blocked.status;
+        }
+      } catch { /* 断言展示服务状态 */ }
+    }
+  } finally {
+    if (relativeService.exitCode === null) { relativeService.kill(); await new Promise(resolve => relativeService.once('exit', resolve)); }
+    if (relativeLinkMade) {
+      if (!fs.lstatSync(relativeLink).isSymbolicLink()
+        || fs.realpathSync.native(relativeLink).toLowerCase() !== fs.realpathSync.native(outsideLog).toLowerCase()) {
+        throw new Error('相对 HOME 临时链接不符，停止清理');
+      }
+      fs.unlinkSync(relativeLink);
+    }
+    const repoReal = fs.realpathSync.native(REPO);
+    const tempReal = fs.realpathSync.native(relativeHomeAbs);
+    if (path.dirname(tempReal).toLowerCase() !== repoReal.toLowerCase()
+      || !path.basename(tempReal).startsWith('agentmem-ui-relative-')) throw new Error('临时 HOME 路径不符，停止清理');
+    fs.rmSync(relativeHomeAbs, { recursive: true, force: false });
+  }
+  ok('S8 相对 AGENTMEM_HOME 可用且库外链接仍拒绝', relativeOut.includes('/#t=')
+    && relativeStatus === 200 && relativeLinkMade && relativeBoundaryStatus === 403,
+    `HOME=${relativeHome} status=${relativeStatus} link=${relativeBoundaryStatus} err=${relativeErr.trim().slice(0, 90)}`);
+}
+if (child.exitCode === null) {
+  child.kill();
+  await new Promise(resolve => child.once('exit', resolve));
+}
+if (started) {
+  const again = spawn(process.execPath, [CLI, 'ui', '--port', String(port), '--no-open'], {
+    cwd: REPO, env: ENV, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let nextOut = '';
+  again.stdout.on('data', b => { nextOut += b; });
+  for (let i = 0; i < 50 && !nextOut.includes(`${base}/#t=`) && again.exitCode === null; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  const token2 = nextOut.match(/#t=([^\s]+)/)?.[1] || '';
+  ok('S2 重启必须生成不同令牌', token2.length >= 28 && token2 !== token);
+  if (again.exitCode === null) { again.kill(); await new Promise(resolve => again.once('exit', resolve)); }
+}
+const failed = results.filter(r => !r.pass);
+console.log(`UI 验收：${results.length - failed.length}/${results.length} 通过。`);
+if (failed.length) process.exitCode = 1;
