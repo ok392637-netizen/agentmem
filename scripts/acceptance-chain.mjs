@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { pathToFileURL } from 'node:url';
 
 const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
@@ -411,6 +412,34 @@ const humanSay = (sid, text, m = 1) => ({ type: 'user', sessionId: sid, uuid: `u
   const pr2 = b.run(['history', '--probe']).out;
   ok('C20 --probe 不把重复写的同一次调用、event_msg 镜像、输出里的字样当漏记；真漏了一次照样报出', !/候选多于索引/.test(pr1) && /dup\.jsonl：原始行里 2 处候选，索引里 1 次调用/.test(pr2),
     `删之前：${pr1.split('\n').filter((l) => /^(claude|codex)/.test(l)).join(' | ')}；删之后：${pr2.split('\n').filter((l) => /dup\.jsonl/.test(l)).join(' | ')}`);
+}
+
+// ---- C21 清除的持久性（第四稿复核 F1 / F2 / F4）：保存清除记录那一步失败后重试，清除照样有效、重建后不复活；
+//      水位整个丢了、从头重扫时不把清掉的摘要存回水位；清除记录的结构不对就不扫
+{
+  const b = box('redact2');
+  const F = path.join(b.src.claude, 'r2.jsonl');
+  fs.writeFileSync(F, jl([humanSay('RD2', '请改 q.ts，顺便记下 QQSECRET77'), editCall('RD2', 'tu-q1', `${R}\\q.ts`)]));
+  b.run(['history', '--scan']);
+  const idq = (b.run(['history', `${R}\\q.ts`]).out.match(/id ([0-9a-f]{12})/) || [])[1];
+  const PRE = path.join(b.base, 'fail-redactions.mjs');
+  fs.writeFileSync(PRE, "import fs from 'node:fs';\nconst orig = fs.writeFileSync;\n"
+    + "fs.writeFileSync = function (p, ...a) { if (String(p).endsWith('redactions.json.tmp')) { const e = new Error('EIO: injected'); e.code = 'EIO'; throw e; } return orig.call(this, p, ...a); };\n");
+  const r1 = b.run(['history', '--redact', idq || 'none'], { NODE_OPTIONS: `--import=${pathToFileURL(PRE).href}` });
+  const r2 = b.run(['history', '--redact', idq || 'none']);
+  const nHash = (() => { try { return JSON.parse(fs.readFileSync(path.join(b.env.AGENTMEM_HOME, 'chain', 'redactions.json'), 'utf8')).hashes.length; } catch { return -1; } })();
+  fs.rmSync(path.join(b.env.AGENTMEM_HOME, 'chainmark.json'), { force: true });   // 水位整个丢了
+  b.run(['history', '--scan']);
+  const markText = fs.readFileSync(path.join(b.env.AGENTMEM_HOME, 'chainmark.json'), 'utf8');
+  fs.rmSync(path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl'), { force: true });   // chain 和水位都删掉重建
+  fs.rmSync(path.join(b.env.AGENTMEM_HOME, 'chainmark.json'), { force: true });
+  b.run(['history', '--scan']);
+  const chainText = fs.readFileSync(path.join(b.env.AGENTMEM_HOME, 'chain', 'claude.jsonl'), 'utf8');
+  fs.writeFileSync(path.join(b.env.AGENTMEM_HOME, 'chain', 'redactions.json'), '{}');
+  const r4 = b.run(['history', '--scan']);
+  ok('C21 清除记录保存失败后重试照样有效、重建不复活；水位从头重建不存回清掉的摘要；清除记录结构不对就不扫',
+    !!idq && r1.code !== 0 && r2.code === 0 && nHash >= 1 && !markText.includes('QQSECRET77') && !chainText.includes('QQSECRET77') && r4.code !== 0 && /结构不对/.test(r4.err),
+    `id ${idq}；第一次 ${r1.code}、重试 ${r2.code}；哈希 ${nHash} 个；水位里还有=${markText.includes('QQSECRET77')}；重建的 chain 里还有=${chainText.includes('QQSECRET77')}；{} 时扫描 ${r4.code}`);
 }
 
 // 和 lib/chain.mjs 同一套拼接和哈希（只给 C18 构造「旧版本写的行」用）

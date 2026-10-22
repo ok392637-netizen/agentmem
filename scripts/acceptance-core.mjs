@@ -14,7 +14,7 @@ const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-test-'));
 // 模型缓存指向机器上那一份 —— 临时 HOME 每次都是空的，跟着它走会每跑一次验收重下 130MB 模型。
 const env = (agent, extra = {}) => ({
   ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: agent,
-  AGENTMEM_MODEL_CACHE: '~/.agentmem/model-cache', ...extra,
+  AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'), ...extra,
 });
 
 const results = [];
@@ -358,6 +358,37 @@ const after19 = peekId(id17a);
 ok('19 旧索引里已经复活的记录：新代码第一次打开时按完整日志里的墓碑删掉',
   before19.m === 1 && before19.v === 1 && after19.m === 0 && after19.v === 0,
   `打开前 全文/向量 ${before19.m}/${before19.v}（模拟的复活）；打开后 ${after19.m}/${after19.v}（应为 0/0）`);
+
+// ---- 19b. 补墓碑时某个日志文件读不了（读的那一刻刚好不见了）：这次不能标「补完了」，下次读得到时补上（第二十三轮复核 P1）
+const resetOld = () => execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "db.prepare('DROP TABLE IF EXISTS forgotten').run();",
+  "db.prepare('DROP TABLE IF EXISTS meta').run();",
+  "db.prepare('DELETE FROM mem WHERE id=?').run(process.argv[2]);",
+  "db.prepare('INSERT INTO mem(id,agent,ts,cwd,type,tags,title,text) VALUES (?,?,?,?,?,?,?,?)').run(process.argv[2], 'alpha', '', '', '', '', '复活的旧记录', '旧索引里已经复活了');",
+  "db.prepare('INSERT OR REPLACE INTO vec(id, v) VALUES (?, ?)').run(process.argv[2], Buffer.alloc(16));",
+  'db.close();',
+].join('\n'), path.join(HOME, 'index.sqlite'), id17a], { cwd: REPO, encoding: 'utf8' });
+resetOld();
+const PRE19 = path.join(HOME, 'deny-read.mjs');
+fs.writeFileSync(PRE19, "import fs from 'node:fs';\nconst orig = fs.readFileSync;\n"
+  + "fs.readFileSync = function (p, ...a) { if (String(p).endsWith(process.env.DENY_FILE)) { const e = new Error('ENOENT: injected'); e.code = 'ENOENT'; throw e; } return orig.call(this, p, ...a); };\n");
+try {
+  execFileSync(process.execPath, ['--import', pathToFileURL(PRE19).href, CLI, 'recall', '触发建索引癸'], {
+    env: { ...env('alpha'), DENY_FILE: 'beta.jsonl' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'] });
+} catch { /* 同步读 beta.jsonl 也会失败，这一次 recall 本身失败是预期的 */ }
+const marked19b = JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
+  "import Database from 'libsql';",
+  'const db = new Database(process.argv[1]);',
+  "let v = null; try { v = db.prepare(\"SELECT v FROM meta WHERE k='forgotten-backfill'\").get() || null; } catch { v = null; }",
+  'db.close(); console.log(JSON.stringify(v));',
+].join('\n'), path.join(HOME, 'index.sqlite')], { cwd: REPO, encoding: 'utf8' }));
+cli('alpha', ['recall', '触发建索引子']);
+const after19b = peekId(id17a);
+ok('19b 补墓碑时有日志文件读不了：这次不标补完，下次读得到时把复活的删掉',
+  marked19b === null && after19b.m === 0 && after19b.v === 0,
+  `读不了 beta.jsonl 那次之后完成标记=${JSON.stringify(marked19b)}（应为 null）；下一次之后 全文/向量 ${after19b.m}/${after19b.v}（应为 0/0）`);
 
 console.log(`\n=== ${results.filter(r => r.pass).length}/${results.length} 通过 ===`);
 fs.rmSync(HOME, { recursive: true, force: true });
