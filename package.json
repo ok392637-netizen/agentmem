@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "五个 agent 共享的本地记忆：共享知识 + 撞车预警 + 归属。无服务器。",
+  "description": "多个 agent（Claude Code / Codex / DeepSeek）共享的本地记忆：共享知识、撞车预警、归属、代码修改历史、仓库交接点，附本机网页界面。",
   "bin": {
     "memo": "bin/memo.mjs"
   },
@@ -11,5 +11,11 @@
     "@huggingface/transformers": "^4.2.0",
     "acorn": "8.14.0",
     "libsql": "^0.5.29"
+  },
+  "author": "bokily",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ok392637-netizen/agentmem.git"
   }
 }
