@@ -63,7 +63,7 @@ Auto-memory and prompt-time recall also need hooks; see "Auto-memory" below.
 ## Use
 
 ```bash
-memo add --title "DNS host record takes only the prefix" --type pitfall --tags dns
+memo add --title "Alibaba Cloud DNS: the host record takes only the prefix" --type pitfall --tags dns,aliyun
 memo recall "host record"
 memo forget <id> --reason "wrong"   # appends a tombstone; the original stays but is no longer retrieved
 memo who                         # who is online and where; collision warnings
@@ -116,7 +116,7 @@ Four measured findings, each of which overturned an earlier assumption:
   when the lexical path also took 30, it pushed semantic ranks 16–30 out wholesale — **a recall fix that lost a hit**.
 - **Rerank must score one pair at a time.** q8 dynamic quantization computes its scale over the whole batch tensor, so batching lets neighbours shift the score of the same pair by
   **0.71 logits** — and the injection threshold sits on that score. Scored one by one, the score is a pure function of `(query, entry)`,
-  and it is also **3.5× faster** (30 entries in 555 ms vs. 1977 ms as one batch — batching pads every row to the longest one, so short documents are mostly wasted compute).
+  and it is also **3.5× faster** (30 entries in 555 ms vs. 1977 ms as one batch — batching pads every row to the longest one, so the short documents are computing nothing but padding).
 - **The injection threshold is 2.5, not 0.** "0 is the model's built-in calibration point" was concluded from the wobbling batched scores and has been retracted.
 
 These findings come from `scripts/bench-recall.mjs`: 14 paraphrase queries (deliberately avoiding the titles' wording)
@@ -136,7 +136,7 @@ Idempotent — run it as often as you like. Everything is attributed to `legacy:
 
 You don't have to remember to write things down. Each agent's session-end hook runs, in the background:
 
-1. **scribe** — scans new transcript content from all three agents and uses **a small model from that agent's own family** to decide whether anything is worth keeping
+1. **scribe** — scans new transcript content from all three agents and uses **a small model from the same family as the agent whose transcript it is** to decide whether anything is worth keeping long-term
 2. **review** — hands each candidate to the model of **the next agent in the ring**; only approved candidates get in
 
 ```bash
@@ -168,7 +168,7 @@ Each agent sets only `runner` (how to call the model) and `model`; **agentmem bu
 |---|---|---|
 | `claude` | `claude -p` with an empty tool list, no MCP, no hooks, no session file | The tool list is an allow-list, so tools added in the future do not show up automatically; with hooks on, the recall hook would stuff unrelated memories into the review prompt |
 | `deepseek` / `kimi` | `bin/llm-api.mjs` calls the API directly (keys from `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`), started with `NODE_USE_ENV_PROXY=1` | No tools and no session files, so by construction it cannot act; Node's built-in fetch ignores `HTTPS_PROXY` by default, so without that switch it fails on networks that require a proxy; error output has keys scrubbed first (some services echo the received Authorization header in a 401) |
-| `codex` | `codex exec` with a read-only sandbox, `config.toml` not loaded, sub-agents off (`agents.enabled=false`), and each tool feature turned off one by one | Used where judgement matters (reviewing claude's candidates): in the author's actual use it is more reliable at this kind of judgement than API models at the same price. ⚠️ It cannot be fully locked down: tools can only be turned off feature by feature (a deny-list); measured, what remains after turning everything off is shell / apply-patch (writes blocked by the read-only sandbox), MCP resource reads and web search, and an auto-update that adds a feature may slip through |
+| `codex` | `codex exec` with a read-only sandbox, `config.toml` not loaded, sub-agents off (`agents.enabled=false`), and each tool feature turned off one by one | Used where judgement matters (reviewing claude's candidates): in the author's actual use it is more reliable at this kind of judgement than API models at the same price. ⚠️ It cannot be fully locked down: tools can only be turned off feature by feature (a deny-list); measured, what remains after turning everything off is shell / apply-patch (writes blocked by the read-only sandbox), MCP resource reads and web search — and if an auto-update adds a new feature, the deny-list may miss it |
 
 Prompts always go through **stdin**, never the command line. `model` in the config accepts only letters, digits and `. _ - : /`: claude is started through `cmd.exe /c claude.cmd`,
 and cmd re-parses the arguments — in Codex review round 20, a `model` of `safe&echo…&rem` ran an extra command and cut off the safety flags after it;
@@ -189,7 +189,7 @@ Six wiring pitfalls, all hit in practice:
 - **codex kills the worker its hook started** (fixed 2026-10-09): codex runs hooks inside a Job, waits for the hook's output to close, and on timeout (30 s)
   terminates the whole Job (Codex review round 11, reading `hooks/command_runner.rs` in 0.162). The old hook measured about 32 s and ended by timeout —
   presumably because the `detached` worker inherited the hook's output pipe (this step is an inference). So the worker started by the Stop hook, and the model processes it called, were all killed:
-  for about 17 hours starting 10-08 16:47, auto-memory **never once finished**; auto.log held only a run of start lines and no errors at all
+  for about 17 hours starting 2026-10-08 16:47, auto-memory **never once finished**; auto.log held only a run of start lines and no errors at all
   (every trigger in that period came from codex exec; claude's SessionEnd does not kill).
   Fix: on Windows the worker is started via WMI (`Win32_Process.Create`); its parent is the WMI service, it is outside the host's Job and inherits no handles (the hook now ends normally in 3.5 s).
   Processes started by WMI do not inherit environment variables (the `HTTPS_PROXY` proxy setting exists only in the environment the hook inherited), so the full environment is handed over directly via `Win32_ProcessStartup.EnvironmentVariables`
@@ -276,7 +276,7 @@ can only choose a runner and the command is generated by code (see the table abo
   **equal it exactly**; when the window is longer, the front cannot be checked, and every re-cut excerpt must fall within those 3000 characters. Anything that cannot be checked (too old, no window information,
   dsh with the old split, the session rewritten under the same path, a quote in the uncheckable front part) is marked "not to be taken as fact" in the review prompt.
 - **Sentence boundaries are only Chinese sentence-final marks (。！？) and newlines**: English `. ! ?` appear in the middle of paths, URLs and quoted values, and an allow-list would never be complete.
-  The cost is that English content carries a bit more context. Chinese sentence-final marks can also appear inside values (`"甲！乙！丙"`), so an excerpt is **marked … whenever it does not reach either end of the source**,
+  The cost is that English content carries a bit more context. Chinese sentence-final marks can also appear inside values (`"甲！乙！丙"`, i.e. "A! B! C!"), so an excerpt is **marked … whenever it does not reach either end of the source**,
   even when it stops on a sentence boundary — the value may be incomplete, but it never pretends to be complete.
 - **A question and its answer can still end up in different segments**: segments are preferably cut at the start of a prompt, but when a single reply is longer than half a segment it has to be cut mid-reply,
   and the model reading the second segment cannot see the question.
