@@ -1,5 +1,5 @@
 // 网页交互入口；index.html 加载，调用 i18n 纯函数和本机 /api 接口。
-// 令牌只留在本页内存；服务数据先进入页面状态，再由文本节点渲染为当前语言。
+// 令牌和未提交草稿只留在本页内存；服务数据与输入先进入页面状态，再由文本节点渲染为当前语言。
 import { en, t as translate, resolveLanguage, normalizeLanguage, LANGUAGE_KEY, relativeTime, formatDate, historyText } from './i18n.js';
 let language = 'en';
 try { language = resolveLanguage(localStorage); } catch { /* 坑：访问存储对象本身也可能被浏览器拒绝。 */ }
@@ -13,8 +13,41 @@ const launchToken = new URLSearchParams(location.hash.slice(1)).get('t');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
 /** 按固定元素编号 id 取页面节点；返回节点，集中入口便于看清动态区域。 */
 const byId = (id) => document.getElementById(id);
-const state = { page: 'memories', q: '', type: '', agent: '', pageNum: 1, repo: '', historyPath: '', selectedId: '', mode: '', flash: null, cache: {}, busy: false, generation: 0 };
+const state = { page: 'memories', q: '', type: '', agent: '', pageNum: 1, repo: '', historyPath: '', selectedId: '', mode: '', flash: null, cache: {}, busy: false, generation: 0, drafts: new Map(), views: new Map() };
 let searchTimer;
+
+/** 以所属页面 page、操作 mode 和目标记录 id 构造草稿键；返回无歧义键，避免不同表单互相覆盖。 */
+function draftKey(page, mode, id) { return JSON.stringify([page, mode, text(id)]); }
+/** 为操作 mode、原记录 item 和字段初值 values 取得内存草稿；返回含原记录快照的草稿，重绘不重新取初值。 */
+function formDraft(mode, item, values) {
+  const id = text(item?.id), key = draftKey(state.page, mode, id);
+  if (!state.drafts.has(key)) state.drafts.set(key, { key, page: state.page, mode, id, item, values });
+  return state.drafts.get(key);
+}
+/** 丢弃已成功提交或取消的 draft；无返回值，只关闭对应页面的同一表单，避免异步回包关闭别页草稿。 */
+function discardDraft(draft) {
+  if (state.drafts.get(draft.key) !== draft) return;
+  state.drafts.delete(draft.key);
+  const view = state.page === draft.page ? state : state.views.get(draft.page);
+  if (view?.mode === draft.mode && (draft.mode === 'add' || view.selectedId === draft.id)) view.mode = '';
+}
+/** 将 host 中当前 draft 的输入与按钮按提交状态禁用；无返回值，只锁该草稿，防止成功回包清除提交后新输入。 */
+function lockDraft(host, draft) {
+  for (const input of host.querySelectorAll('input, textarea, select, button')) input.disabled = !!draft.submitting;
+}
+/** 提交内存草稿 draft 对应的 path/body，after 接收成功结果；返回完成承诺，失败后解锁原稿，重绘仍遵守该稿的锁。 */
+async function submitDraft(draft, path, body, after) {
+  if (state.busy || draft.submitting) return;
+  draft.submitting = true;
+  try { repaint(); await perform(path, body, after); }
+  finally { draft.submitting = false; repaint(); }
+}
+/** 重绘当前加载态；无参数和返回值，已打开的表单从内存恢复，首次加载仍显示骨架。 */
+function renderLoading() {
+  if (state.mode === 'add' || state.drafts.has(draftKey(state.page, state.mode, state.selectedId))) {
+    ({ memories: renderMemories, handoffs: renderHandoffs, pending: renderPending })[state.page](state.cache[state.page] || { items: [] });
+  } else clear(byId('workspace')).append(skeleton());
+}
 
 /** 创建标签为 tag 的元素，className 是语义样式，content 是不可信纯文本；返回节点，文字只走 textContent。 */
 function el(tag, className, content) {
@@ -138,10 +171,13 @@ async function perform(path, body, after) {
   } catch (error) { setFlash('error.operation', null, { error }); }
   finally { state.busy = false; }
 }
-/** 切换到页面 page；无返回值，更新导航当前态并清除只属于旧页的选择。 */
+/** 切换到页面 page；无返回值，保存并恢复各页的选择与表单模式，让返回旧页能继续输入。 */
 function changePage(page) {
   clearTimeout(searchTimer);
-  state.page = page; state.selectedId = ''; state.mode = '';
+  state.views.set(state.page, { selectedId: state.selectedId, mode: state.mode });
+  state.page = page;
+  const view = state.views.get(page);
+  state.selectedId = view?.selectedId || ''; state.mode = view?.mode || '';
   for (const nav of byId('nav-items').querySelectorAll('button[data-page]')) {
     if (nav.dataset.page === page) nav.setAttribute('aria-current', 'page'); else nav.removeAttribute('aria-current');
   }
@@ -161,7 +197,7 @@ async function refresh() {
   renderChrome();
   // 搜索等待模型时仍保留输入框；响应回来后也恢复光标，才能连续用键盘输入。
   if (state.page !== 'memories' || !byId('memory-query')) clear(byId('controls'));
-  clear(byId('workspace')).append(skeleton());
+  renderLoading();
   if (!launchToken) {
     byId('auth-warning').hidden = false;
     byId('auth-warning').textContent = t('auth.missing');
@@ -179,6 +215,7 @@ async function refresh() {
   try {
     const data = await api(path);
     if (generation !== state.generation) return;
+    if (page === 'memories' && Number.isSafeInteger(data.page) && data.page > 0) state.pageNum = data.page;
     state.loading = false; state.cache[page] = data;
     clear(byId('workspace'));
     ({ memories: renderMemories, handoffs: renderHandoffs, pending: renderPending, presence: renderPresence, history: renderHistory })[page](data);
@@ -208,8 +245,8 @@ function renderCollision(data) {
   const summary = collisions.map((c) => t('collision.agents', { agents: (c.agents || []).join(t('collision.join')), repo: pathTail(c.cwd) })).join(t('collision.separator'));
   put(host, span(t('collision.warning', { summary })), button(t('collision.view'), () => changePage('presence')));
 }
-/** 从列表 items 中按 state 选择当前项；返回选中记录，没有选择时回退首项。 */
-function selected(items) { return items.find((item) => text(item.id) === state.selectedId) || items[0] || null; }
+/** 从列表 items 中按 state 选择当前项；返回记录，活动草稿的原记录优先于首项，避免查询变化把输入绑到另一条记录。 */
+function selected(items) { return items.find((item) => text(item.id) === state.selectedId) || state.drafts.get(draftKey(state.page, state.mode, state.selectedId))?.item || items[0] || null; }
 /** 构造列表按钮：item 是记录，active 表示选中，onClick 处理选择；返回整行文本节点。 */
 function memoryRow(item, active, onClick) {
   const row = button('', onClick, 'list-row'); row.setAttribute('aria-current', active ? 'true' : 'false');
@@ -242,7 +279,6 @@ function renderMemoryControls(data) {
 /** 渲染记忆列表与详情：data 是本页 API 结果；无返回值，保留搜索焦点和选中项。 */
 function renderMemories(data) {
   const items = data.items || [];
-  if (Number.isSafeInteger(data.page) && data.page > 0) state.pageNum = data.page;
   const focused = document.activeElement === byId('memory-query');
   const cursor = focused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   byId('memory-count').textContent = String(data.total ?? items.length);
@@ -264,7 +300,7 @@ function renderMemories(data) {
   }
   const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', t('memory.detail'));
   if (state.mode === 'add') renderMemoryForm(detail, null);
-  else if (items.length) renderMemoryDetail(detail, selected(items));
+  else if (selected(items)) renderMemoryDetail(detail, selected(items));
   else detail.append(message(t('memory.noneSelected'), t('memory.selectHint')));
   put(clear(byId('workspace')), list, detail);
   if (focused) { search.input.focus(); search.input.setSelectionRange(...cursor); }
@@ -286,42 +322,46 @@ function renderMemoryDetail(host, item) {
   put(actions, button(t('memory.copyId'), () => navigator.clipboard.writeText(text(item.id)).then(() => setFlash('memory.copied', null)).catch(() => setFlash('memory.copyFailed', null))), button(t('memory.edit'), () => { state.mode = 'edit'; renderMemories(state.cache.memories); }), button(t('memory.forget'), () => { state.mode = 'forget'; renderMemories(state.cache.memories); }, 'button subtle-danger'));
   host.append(actions);
 }
-/** 在 host 中构造新增或编辑表单；item 为空表示新增，无返回值，提交后刷新服务端状态。 */
+/** 在 host 中构造新增或编辑表单；item 为空表示新增，无返回值，字段以内存草稿为准，成功或取消才丢弃。 */
 function renderMemoryForm(host, item) {
+  const draft = formDraft(item ? 'edit' : 'add', item, { title: item?.title || '', text: item?.text || '', tags: (item?.tags || []).join(', '), type: item?.type || 'fact' });
   const form = el('form', 'form');
-  const title = field(t('form.title'), item?.title || '', () => {}, { required: true, maxLength: 500 });
-  const body = field(t('form.body'), item?.text || '', () => {}, { multiline: true });
-  const tags = field(t('form.tags'), (item?.tags || []).join(', '), () => {});
+  const title = field(t('form.title'), draft.values.title, (value) => { draft.values.title = value; }, { required: true, maxLength: 500 });
+  const body = field(t('form.body'), draft.values.text, (value) => { draft.values.text = value; }, { multiline: true });
+  const tags = field(t('form.tags'), draft.values.tags, (value) => { draft.values.tags = value; });
   const choices = Object.entries(typeNames()).map(([value, label]) => [value, label]);
   if (item?.type && !typeNames()[item.type]) choices.push([item.type, Object.hasOwn(en, 'type.' + item.type) ? t('type.' + item.type) : item.type]);
-  const type = select(t('form.type'), choices, item?.type || 'fact', () => {});
+  const type = select(t('form.type'), choices, draft.values.type, (value) => { draft.values.type = value; });
   put(form, title.wrap, body.wrap, tags.wrap, type, el('p', 'form-note', item ? t('form.editNote') : t('form.addNote')));
   const actions = el('div', 'button-row');
-  put(actions, button(item ? t('form.save') : t('memory.add'), () => form.requestSubmit(), 'button-primary'), button(t('common.cancel'), () => { state.mode = ''; renderMemories(state.cache.memories); }));
+  put(actions, button(item ? t('form.save') : t('memory.add'), () => form.requestSubmit(), 'button-primary'), button(t('common.cancel'), () => { discardDraft(draft); renderMemories(state.cache.memories || { items: [] }); }));
   form.append(actions);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
     const fields = { title: title.input.value, text: body.input.value, type: type.querySelector('select').value, tags: tags.input.value.split(',').map((part) => part.trim()).filter(Boolean) };
     const oldId = item?.id;
-    perform(item ? '/api/edit' : '/api/add', item ? { id: oldId, ...fields } : fields, (result) => {
-      state.mode = ''; state.selectedId = text(result.record?.id); renderMemories(state.cache.memories);
+    submitDraft(draft, item ? '/api/edit' : '/api/add', item ? { id: oldId, ...fields } : fields, (result) => {
+      discardDraft(draft);
+      const view = state.page === 'memories' ? state : state.views.get('memories');
+      if (view && !view.mode) view.selectedId = text(result.record?.id);
       if (item) setFlash('flash.saved', { path: '/api/undo-edit', body: { id: result.record?.id, previousId: result.previousId || oldId }, after: (undo) => { state.selectedId = text(undo.record?.id); setFlash('flash.editUndone', null); } }, { title: fields.title });
       else setFlash('flash.added', { path: '/api/forget', body: { id: result.record?.id, reason: t('reason.undoAdd') }, after: () => setFlash('flash.addUndone', null) }, { title: fields.title });
     });
   });
-  host.append(form);
+  lockDraft(form, draft); host.append(form);
 }
 /** 在 host 中展开忘记确认；item 是目标记录，无返回值，原因会作为追加日志的一部分。 */
 function renderForgetForm(host, item) {
+  const draft = formDraft('forget', item, { reason: '' });
   const box = el('div', 'danger-box');
   put(box, el('strong', '', t(state.page === 'handoffs' ? 'forget.handoff' : 'forget.memory')), el('p', '', t('forget.note')));
-  const reason = field(t('forget.reason'), '', () => {}); box.append(reason.wrap);
+  const reason = field(t('forget.reason'), draft.values.reason, (value) => { draft.values.reason = value; }); box.append(reason.wrap);
   const actions = el('div', 'button-row');
-  put(actions, button(t('forget.confirm'), () => perform('/api/forget', { id: item.id, reason: reason.input.value }, () => {
-    state.mode = ''; state.selectedId = '';
+  put(actions, button(t('forget.confirm'), () => submitDraft(draft, '/api/forget', { id: item.id, reason: reason.input.value }, () => {
+    discardDraft(draft);
     setFlash('flash.forgotten', { path: '/api/restore', body: { id: item.id }, after: (result) => { state.selectedId = text(result.record?.id); setFlash('flash.restored', null); } });
-  }), 'button-danger'), button(t('common.cancel'), () => { state.mode = ''; (state.page === 'handoffs' ? renderHandoffs : renderMemories)(state.cache[state.page]); }));
-  box.append(actions); host.append(box);
+  }), 'button-danger'), button(t('common.cancel'), () => { discardDraft(draft); (state.page === 'handoffs' ? renderHandoffs : renderMemories)(state.cache[state.page]); }));
+  box.append(actions); lockDraft(box, draft); host.append(box);
 }
 /** 将交接记录 item 的已做、未完成和下一步组合成正文；返回保留原始业务内容的纯文本。 */
 function handoffText(item) { return [item.done && t('handoff.done', { text: item.done }), (item.pending || item.open) && t('handoff.pending', { text: item.pending || item.open }), item.next && t('handoff.next', { text: item.next })].filter(Boolean).join('\n\n') || item.text || t('common.noBody'); }
@@ -381,15 +421,18 @@ function renderPending(data) {
     const actions = el('div', 'button-row');
     actions.append(button(t('pending.approve'), () => perform('/api/review', { id: item.id, decision: 'approve' }, (result) => {
       const id = result.record?.id;
+      const draft = state.drafts.get(draftKey('pending', 'reject', item.id));
+      if (draft) discardDraft(draft);
       setFlash('flash.approved', id ? { path: '/api/forget', body: { id, reason: t('reason.undoApprove') }, after: () => setFlash('flash.approvalUndone', null) } : null);
     }), 'button-primary'));
     actions.append(button(t('pending.reject'), () => { state.mode = 'reject'; renderPending(data); }, 'button subtle-danger')); detail.append(actions);
     if (state.mode === 'reject') {
-      const reason = field(t('pending.reason'), '', () => {}, { required: true });
+      const draft = formDraft('reject', item, { reason: '' });
+      const reason = field(t('pending.reason'), draft.values.reason, (value) => { draft.values.reason = value; }, { required: true });
       const form = el('form', 'form');
-      put(form, reason.wrap, button(t('pending.confirmReject'), () => form.requestSubmit(), 'button-danger'), button(t('common.cancel'), () => { state.mode = ''; renderPending(data); }));
-      form.addEventListener('submit', (event) => { event.preventDefault(); if (reason.input.value.trim()) perform('/api/review', { id: item.id, decision: 'reject', reason: reason.input.value.trim() }, () => { state.mode = ''; setFlash('flash.rejected', null); }); });
-      detail.append(form);
+      put(form, reason.wrap, button(t('pending.confirmReject'), () => form.requestSubmit(), 'button-danger'), button(t('common.cancel'), () => { discardDraft(draft); renderPending(data); }));
+      form.addEventListener('submit', (event) => { event.preventDefault(); if (reason.input.value.trim()) submitDraft(draft, '/api/review', { id: item.id, decision: 'reject', reason: reason.input.value.trim() }, () => { discardDraft(draft); setFlash('flash.rejected', null); }); });
+      lockDraft(form, draft); detail.append(form);
     }
   }
   put(clear(byId('workspace')), list, detail);
@@ -449,7 +492,7 @@ function repaint() {
   if (state.cache.presence) renderCollision(state.cache.presence);
   if (state.page === 'memories' && (state.loading || state.loadError)) renderMemoryControls(state.cache.memories || { items: [] });
   if (state.loadError) { showError(state.page, state.loadError, refresh); return; }
-  if (state.loading) { clear(byId('workspace')).append(skeleton()); return; }
+  if (state.loading) { renderLoading(); return; }
   const data = state.cache[state.page];
   if (data) ({ memories: renderMemories, handoffs: renderHandoffs, pending: renderPending, presence: renderPresence, history: renderHistory })[state.page](data);
 }
@@ -457,11 +500,9 @@ function repaint() {
 function changeLanguage(value) {
   language = normalizeLanguage(value);
   try { localStorage.setItem(LANGUAGE_KEY, language); } catch { /* 偏好写入失败不妨碍本页使用。 */ }
-  // 坑：重绘会创建新表单节点；先保留草稿和展开状态，避免切换语言丢掉尚未提交的输入。
-  const fields = [...document.querySelectorAll('main input, main textarea, main select')].map((node) => node.value);
+  // 坑：重绘会创建新节点；草稿来自 state，展开状态单独保留，不能按控件序号把旧输入灌进新表单。
   const expanded = [...document.querySelectorAll('main details')].map((node) => node.open);
   repaint();
-  document.querySelectorAll('main input, main textarea, main select').forEach((node, index) => { if (fields[index] !== undefined) node.value = fields[index]; });
   document.querySelectorAll('main details').forEach((node, index) => { node.open = !!expanded[index]; });
 }
 byId('language').addEventListener('change', (event) => changeLanguage(event.target.value));

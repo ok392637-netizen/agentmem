@@ -1,4 +1,5 @@
 // memo ui 验收脚本：位于独立验收层，由开发者运行，调用真实 CLI 和 HTTP 服务。
+// 开发者调用本脚本；本脚本启动真实服务并驱动前端内存 DOM，用临时 HOME 构造夹具，最后汇总断言。
 // 核心数据流：在临时 HOME 构造夹具、发起请求、核对文件与响应，再输出逐项结果。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -7,6 +8,8 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
+import vm from 'node:vm';
+import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
 
@@ -64,6 +67,209 @@ const I18N_FILE = path.join(REPO, 'ui', 'i18n.js');
 let i18n = {};
 try { i18n = await import(pathToFileURL(I18N_FILE).href); } catch { /* L1 和 L3 会报告模块缺失。 */ }
 const { en, zh, resolveLanguage } = i18n;
+
+/** 创建只覆盖应用所用接口的内存 DOM；无业务参数，返回文档，真实应用仍负责事件与渲染。 */
+function memoryDocument() {
+  class Node {
+    /** tag 是界面元素名；初始化节点，避免依赖浏览器或额外 DOM 包。 */
+    constructor(tag) { this.tag = tag; this.children = []; this.dataset = {}; this.attributes = {}; this.listeners = {}; this.parent = null; this._text = ''; this._value = ''; }
+    /** 返回节点及后代的纯文本，供测试按当前语言定位按钮。 */
+    get textContent() { return this._text + this.children.map(node => node.textContent).join(''); }
+    /** value 是界面文案；赋值时移除旧子节点，与浏览器文本赋值行为一致。 */
+    set textContent(value) { this.replaceChildren(); this._text = String(value); }
+    /** 返回表单当前值；选择框遵循显式选项或首项的浏览器默认值。 */
+    get value() { return this.tag === 'select' ? (this.children.find(node => node.selected) || this.children[0])?.value || '' : this._value; }
+    /** value 是用户输入或恢复值；同步选择框选项，确保测试覆盖类型草稿。 */
+    set value(value) { this._value = String(value); if (this.tag === 'select') for (const option of this.children) option.selected = option.value === this._value; }
+    /** nodes 是新增界面节点；更新父子关系，无返回值。 */
+    append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } }
+    /** node 是首个显示的提示；插到当前内容之前，无返回值。 */
+    prepend(node) { node.parent = this; this.children.unshift(node); }
+    /** nodes 是重绘后的内容；断开旧关系后替换，无返回值，防止测试误读已删除表单。 */
+    replaceChildren(...nodes) { for (const node of this.children) node.parent = null; this.children = []; this._text = ''; this.append(...nodes); }
+    /** name/value 是文本属性；保存后供选择器检查，无返回值。 */
+    setAttribute(name, value) { this.attributes[name] = String(value); }
+    /** name 是取消的属性；无返回值，用于导航当前态。 */
+    removeAttribute(name) { delete this.attributes[name]; }
+    /** event 是用户动作，handler 是应用回调；登记监听，无返回值。 */
+    addEventListener(event, handler) { (this.listeners[event] ||= []).push(handler); }
+    /** event 是用户动作；执行真实监听器，无返回值，不直接修改应用状态。 */
+    fire(event) { for (const handler of this.listeners[event] || []) handler({ target: this, preventDefault() {} }); }
+    /** 提交当前表单；无参数和返回值，验收只使用满足原生必填约束的输入。 */
+    requestSubmit() { this.fire('submit'); }
+    /** 将本节点设为焦点；无参数和返回值，供应用恢复查询光标。 */
+    focus() { document.activeElement = this; }
+    /** start/end 是查询光标范围；保存后供重绘读取，无返回值。 */
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    /** selector 是应用使用的标签或属性选择器；返回是否匹配，不模拟未使用的 CSS。 */
+    matches(selector) {
+      const match = selector.match(/^([\w-]+)?(?:\[([\w-]+)\])?$/);
+      if (!match) throw new Error(`unsupported selector: ${selector}`);
+      const [, tag, attr] = match;
+      return (!tag || this.tag === tag) && (!attr || (attr === 'id' ? !!this.id : attr.startsWith('data-')
+        ? Object.hasOwn(this.dataset, attr.slice(5).replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())) : Object.hasOwn(this.attributes, attr)));
+    }
+    /** selector 是界面查询条件；返回仍连接在本节点下的匹配后代，支持应用用到的后代与逗号选择器。 */
+    querySelectorAll(selector) {
+      const selectors = selector.split(',').map(part => part.trim().split(/\s+/));
+      const found = [];
+      const visit = node => {
+        for (const child of node.children) {
+          if (selectors.some(parts => {
+            if (!child.matches(parts.at(-1))) return false;
+            let ancestor = child.parent;
+            for (let i = parts.length - 2; i >= 0; i--) {
+              while (ancestor && !ancestor.matches(parts[i])) ancestor = ancestor.parent;
+              if (!ancestor) return false;
+              ancestor = ancestor.parent;
+            }
+            return true;
+          })) found.push(child);
+          visit(child);
+        }
+      };
+      visit(this); return found;
+    }
+    /** selector 是单个界面目标；返回第一个匹配节点或空值。 */
+    querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  }
+  const root = new Node('html'), main = new Node('main'); root.append(main);
+  const document = { documentElement: root, activeElement: root, createElement: tag => new Node(tag),
+    querySelectorAll: selector => root.querySelectorAll(selector),
+    getElementById: id => root.querySelectorAll('[id]').find(node => node.id === id) || null };
+  for (const id of ['workspace', 'controls', 'page-title', 'page-subtitle', 'toolbar-actions', 'flash', 'auth-warning',
+    'nav-items', 'language', 'local-address', 'presence-count', 'pending-count', 'memory-count', 'collision']) {
+    const node = new Node(id === 'language' ? 'select' : 'div'); node.id = id; node.setAttribute('id', id); main.append(node);
+  }
+  // 语言选择器属于侧栏，不在 main 的表单快照范围内。
+  const language = document.getElementById('language'); main.children = main.children.filter(node => node !== language); root.append(language);
+  for (const value of ['en', 'zh']) { const option = new Node('option'); option.value = value; language.append(option); }
+  for (const page of ['memories', 'pending', 'handoffs', 'presence', 'history']) {
+    const nav = new Node('button'); nav.dataset.page = page; document.getElementById('nav-items').append(nav);
+  }
+  return document;
+}
+
+/** 运行真实应用的草稿回归；无业务参数，返回每个场景的结果，独立收集失败以免首个红灯遮住后续路径。 */
+async function draftRegression() {
+  const checks = [];
+  const marker = 'UNSAVED_DRAFT_L6';
+  const original = { id: 'memory-l6', title: 'original title', text: 'original body', type: 'fact', tags: ['original'] };
+  const candidate = { id: 'pending-l6', kind: 'experience', title: 'candidate', text: 'candidate body' };
+  const source = fs.readFileSync(path.join(REPO, 'ui', 'app.js'), 'utf8');
+  const imports = parse(source, { ecmaVersion: 'latest', sourceType: 'module' }).body.filter(node => node.type === 'ImportDeclaration');
+  assert.equal(imports.length, 1, 'DOM 验收必须注入唯一的词典依赖');
+  const bindings = Object.fromEntries(imports[0].specifiers.map(spec => [spec.local.name, i18n[spec.imported.name]]));
+  /** name 是回归场景名，run 执行用户动作；记录结果，无返回值，所有断言最终归入 L6。 */
+  async function scenario(name, run) {
+    const document = memoryDocument(), requests = [], writes = [], reads = [], timers = new Map();
+    const stores = [new Map(), new Map()], storageWrites = [];
+    const storage = store => ({ getItem: key => store.get(key) ?? null,
+      setItem: (key, value) => { storageWrites.push([key, String(value)]); store.set(key, String(value)); }, removeItem: key => store.delete(key) });
+    const data = url => url.split('?')[0] === '/api/memories' ? { items: [original], total: 3, pageSize: 1, page: Number(new URLSearchParams(url.split('?')[1]).get('page') || 1) } : url === '/api/pending' ? { items: [candidate] } : { items: [] };
+    let held = null, failWrite = false, holdWrite = false;
+    /** 返回尚未放行的路由响应；辅助请求立即完成，确保只控制正在复现的查询。 */
+    const fetch = (url, options) => {
+      const route = url.split('?')[0];
+      const response = payload => ({ ok: true, json: async () => payload });
+      if (options.method === 'POST') {
+        writes.push({ route, body: JSON.parse(options.body) });
+        const result = failWrite ? { ok: false, status: 500, json: async () => ({ code: 'internal_error' }) } : response({ record: { id: 'saved-l6' } });
+        return holdWrite ? new Promise(resolve => requests.push(() => resolve(result))) : Promise.resolve(result);
+      }
+      reads.push(url);
+      if (route === held) return new Promise(resolve => requests.push(() => resolve(response(data(url)))));
+      return Promise.resolve(response(data(url)));
+    };
+    vm.runInNewContext(source.slice(0, imports[0].start) + source.slice(imports[0].end), {
+      ...bindings, document, localStorage: storage(stores[0]), sessionStorage: storage(stores[1]), fetch, URLSearchParams,
+      location: { hash: '#t=synthetic-l6-token', pathname: '/', search: '', host: '127.0.0.1:7777' }, history: { replaceState() {} },
+      setTimeout: callback => { const id = {}; timers.set(id, callback); return id; }, clearTimeout: id => timers.delete(id),
+    }, { filename: 'ui/app.js' });
+    const settle = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
+    const all = selector => document.querySelectorAll(selector);
+    const click = key => {
+      const lang = document.documentElement.lang === 'zh-CN' ? 'zh' : 'en';
+      const node = all('button').find(button => button.textContent === i18n.t(key, {}, lang));
+      assert.ok(node, `missing button ${key}`); node.fire('click');
+    };
+    const input = (node, value) => { assert.ok(node, `missing input for ${value}`); node.value = value; node.fire(node.tag === 'select' ? 'change' : 'input'); };
+    const language = () => { const node = document.getElementById('language'); node.value = document.documentElement.lang === 'en' ? 'zh' : 'en'; node.fire('change'); };
+    const navigate = async page => { all('button[data-page]').find(node => node.dataset.page === page).fire('click'); await settle(); };
+    const query = () => { held = '/api/memories'; input(document.getElementById('memory-query'), 'loading'); for (const [id, callback] of timers) { timers.delete(id); callback(); } };
+    const release = async () => { held = null; assert.ok(requests.length, 'query was not suspended'); requests.splice(0).forEach(resolve => resolve()); await settle(); };
+    const noStorage = () => assert.ok([...storageWrites, ...stores.flatMap(store => [...store])]
+      .every(([key, value]) => !`${key}${value}`.includes(marker)), 'draft persisted in browser storage');
+    try {
+      await settle();
+      await run({ document, all, click, input, language, navigate, query, release, settle, writes, reads, noStorage,
+        hold: route => { held = route; }, fail: value => { failWrite = value; }, holdWrite: value => { holdWrite = value; } });
+      checks.push(`${name}=PASS`);
+    } catch (error) { checks.push(`${name}=FAIL:${error.message.split('\n')[0]}`); }
+    finally {
+      try { noStorage(); } catch (error) { checks.push(`${name}-storage=FAIL:${error.message}`); }
+      held = null; requests.splice(0).forEach(resolve => resolve()); await settle();
+    }
+  }
+  for (const mode of ['add', 'edit']) await scenario(mode, async ui => {
+    ui.query();
+    if (mode === 'edit') { ui.click('memory.add'); ui.click('common.cancel'); }
+    ui.click(mode === 'add' ? 'memory.add' : 'memory.edit');
+    /** 读取当前表单；返回业务字段，测试必须重新定位重绘后的节点。 */
+    const fields = () => ({ title: ui.all('form input')[0], body: ui.all('form textarea')[0], tags: ui.all('form input')[1], type: ui.all('form select')[0] });
+    const values = { title: `${marker} title`, body: marker, tags: `${marker}, tag`, type: 'solution' };
+    for (const [key, value] of Object.entries(values)) ui.input(fields()[key], value);
+    /** stage 是触发重绘的动作；逐字段核对新节点值并检查两种存储，无返回值。 */
+    const retained = stage => { for (const [key, value] of Object.entries(values)) assert.equal(fields()[key]?.value, value, `${mode}/${stage}/${key}`); ui.noStorage(); };
+    ui.language(); retained('language');
+    await ui.release(); retained('response');
+    await ui.navigate('presence'); await ui.navigate('memories'); retained('navigation');
+    ui.fail(true); ui.holdWrite(true); ui.document.querySelectorAll('form')[0].requestSubmit(); await ui.settle();
+    assert.ok(Object.values(fields()).every(node => node.disabled), `${mode}/submitting-lock`);
+    ui.language(); retained('submitting-language');
+    assert.ok(Object.values(fields()).every(node => node.disabled), `${mode}/submitting-repaint-lock`);
+    await ui.navigate('presence'); await ui.navigate('memories'); retained('submitting-navigation');
+    assert.ok(Object.values(fields()).every(node => node.disabled), `${mode}/submitting-navigation-lock`);
+    await ui.release(); retained('failed-submit');
+    assert.ok(Object.values(fields()).every(node => !node.disabled), `${mode}/failed-submit-unlock`);
+    ui.fail(false); ui.holdWrite(false); ui.document.querySelectorAll('form')[0].requestSubmit(); await ui.settle();
+    assert.equal(ui.writes.at(-1).body.text, marker, 'submitted payload');
+    if (mode === 'edit') ui.click('memory.edit'); else ui.click('memory.add');
+    assert.equal(fields().body.value, mode === 'edit' ? original.text : '', `${mode}/success-clears`);
+    ui.input(fields().body, marker); ui.click('common.cancel');
+    ui.click(mode === 'edit' ? 'memory.edit' : 'memory.add');
+    assert.equal(fields().body.value, mode === 'edit' ? original.text : '', `${mode}/cancel-clears`);
+  });
+  for (const mode of ['add', 'edit', 'forget']) await scenario(`${mode}-pagination`, async ui => {
+    ui.click(mode === 'add' ? 'memory.add' : `memory.${mode}`);
+    const body = ui.all(mode === 'forget' ? 'aside input' : 'form textarea')[0];
+    ui.input(body, marker);
+    ui.click('memory.next'); await ui.settle();
+    assert.ok(ui.reads.includes('/api/memories?page=2'), `${mode}/next-page-request`);
+    assert.equal(ui.all(mode === 'forget' ? 'aside input' : 'form textarea')[0]?.value, marker, `${mode}/next-page-draft`);
+  });
+  for (const action of ['reject', 'forget']) await scenario(action, async ui => {
+    if (action === 'reject') await ui.navigate('pending');
+    ui.click(action === 'reject' ? 'pending.reject' : 'memory.forget');
+    const reason = () => ui.all(action === 'reject' ? 'form input' : 'aside input')[0];
+    ui.input(reason(), marker);
+    ui.language(); assert.equal(reason()?.value, marker, `${action}/language`);
+    const page = action === 'reject' ? 'pending' : 'memories';
+    ui.hold(`/api/${page}`); await ui.navigate('presence'); await ui.navigate(page); ui.language();
+    await ui.release(); assert.equal(reason()?.value, marker, `${action}/navigation-response`);
+    ui.click('common.cancel'); ui.click(action === 'reject' ? 'pending.reject' : 'memory.forget');
+    assert.equal(reason().value, '', `${action}/cancel-clears`);
+    ui.input(reason(), marker);
+    if (action === 'reject') ui.all('form')[0].requestSubmit(); else ui.click('forget.confirm');
+    await ui.settle(); ui.click(action === 'reject' ? 'pending.reject' : 'memory.forget');
+    assert.equal(reason().value, '', `${action}/success-clears`);
+  });
+  return checks;
+}
+
+const draftChecks = await draftRegression();
+ok('L6 草稿跨语言、查询回包与切页保留，成功/取消清除且不落浏览器存储',
+  draftChecks.every(check => !check.includes('=FAIL')), draftChecks.join('\n      '));
 
 // 从用户可见文案 value 提取命名参数；返回去重排序后的占位符，顺序不影响双语一致性断言。
 /** 提取用户可见文案 value 的命名参数；返回排序后的集合，供 L1 比较两种语言占位符。 */
@@ -192,7 +398,8 @@ import net from 'node:net';
 const log = ${JSON.stringify(probeLog)};
 const marker = ${JSON.stringify(marker)};
 const fault = ${JSON.stringify(fault)};
-const injected = () => Object.assign(new Error('isolated test fault'), { code: 'EIO' });
+const injected = () => Object.assign(new Error(fault.startsWith('code-') ? ${JSON.stringify(String.raw`C:\fake\private\path`)} : 'isolated test fault'),
+  { code: 'EIO', ...(fault.startsWith('code-') ? { uiCode: fault === 'code-known' ? 'invalid_id' : fault.slice(5) } : {}) });
 const append = fs.appendFileSync.bind(fs);
 fs.appendFileSync = (...args) => {
   if (fs.existsSync(marker) && (fault === 'forget' || fault === 'undo') && String(args[0]) === log + ${JSON.stringify(path.sep + 'human.jsonl')}
@@ -201,7 +408,7 @@ fs.appendFileSync = (...args) => {
 };
 const readDir = fs.readdirSync.bind(fs);
 fs.readdirSync = (...args) => {
-  if (fs.existsSync(marker) && fault === 'internal' && String(args[0]) === log) throw injected();
+  if (fs.existsSync(marker) && (fault === 'internal' || fault.startsWith('code-')) && String(args[0]) === log) throw injected();
   return readDir(...args);
 };
 const createServer = net.createServer.bind(net);
@@ -248,7 +455,7 @@ net.createServer = (...args) => {
       fs.writeFileSync(marker, '1');
       return await send('/api/undo-edit', { id: edited.data.record.id, previousId: original.data.record.id });
     }
-    if (fault === 'internal') {
+    if (fault === 'internal' || fault.startsWith('code-')) {
       fs.writeFileSync(marker, '1');
       return await send('/api/memories', undefined, 'GET');
     }
@@ -277,6 +484,14 @@ function rawRequest(route, headers = {}) {
   });
 }
 if (started) {
+  const privatePath = String.raw`C:\fake\private\path`;
+  const unknownErrors = await Promise.all(['invented', 'toString', '__proto__'].map(code => isolatedError(`code-${code}`)));
+  const knownError = await isolatedError('code-known');
+  ok('L7 未知 uiCode 不泄露原文，已知业务码保留兼容消息',
+    unknownErrors.every(response => response.status === 500 && response.data?.code === 'internal_error'
+      && response.data?.error === zh['error.internal_error'] && !JSON.stringify(response.data).includes('fake'))
+      && knownError.status === 500 && knownError.data?.code === 'invalid_id' && knownError.data?.error === privatePath,
+    `未知=${unknownErrors.map(response => `${response.status}/${response.data?.code}/path=${JSON.stringify(response.data).includes('fake')}`).join(',')} 已知=${knownError.status}/${knownError.data?.code}/原文=${knownError.data?.error === privatePath}`);
   // S1：对 ::1 的连接不应成功；监听地址由真实 TCP 行为确认。
   let ipv6Rejected = false;
   try { await fetch(`http://[::1]:${port}/`, { signal: AbortSignal.timeout(1000) }); } catch { ipv6Rejected = true; }
