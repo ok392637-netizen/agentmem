@@ -1,10 +1,11 @@
 # agentmem
 
 让几个编程 agent 共用一份本地记忆：一个 agent 踩过的坑，别的 agent 下次能搜到；
-谁正在动哪个目录、哪个文件被谁改过、这个仓库上次做到哪，都查得到。
+谁最近在哪个目录干活、哪个文件被谁改过、这个仓库上次做到哪，都查得到。
 
 支持 Claude Code（`claude`）、Codex（`codex`）、作者用来跑 DeepSeek 模型的终端 agent（`dsh`）和 Kimi Code（`kimi`）。
-数据全在本机 `~/.agentmem`，是能直接 `cat` 的纯文本；**不需要服务器、账号或云同步**。
+记忆库在本机 `~/.agentmem`：真相源是能直接 `cat` 的 JSONL，索引是删了能重建的 SQLite；**不需要服务器，也没有云同步**。
+注意：开了自动记忆的话，会话片段会交给你在 `scribes.json` 里配的模型（Claude / Codex 的命令行，或 DeepSeek / Kimi 的 API）去判断和审核 —— 那一步离开本机，需要相应的账号或 API key。
 
 ![memo ui：本机网页界面](docs/ui-desktop.png)
 
@@ -13,10 +14,10 @@
 | | 怎么用 | 一句话 |
 |---|---|---|
 | 共享知识 | `memo add` / `memo recall` | 任一 agent 写的，其它 agent 能检索到；字面 + 语义两路粗筛，再用交叉编码器精排 |
-| 自动记忆 | 会话结束的 hook | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库（claude / codex / dsh） |
-| 提问前召回 | 提问的 hook | 每次提问前，把最相关的几条记忆注入上下文 |
-| 撞车预警 | `memo who` | 我正要动的目录，别人是不是刚动过 / 正在动 |
-| 归属 | 每条记录自带 | 每条记忆都知道是谁写的，没有默认身份 |
+| 自动记忆 | 会话结束（Claude）/ 每轮回复结束（Codex、dsh）的 hook | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库（claude / codex / dsh） |
+| 提问前召回 | 提问的 hook | 每个会话第一次正经提问时（12 个字以上），注入最相关的至多 2 条记忆；提到「继续 / 上次 / 下一步」时附上交接点 |
+| 撞车预警 | `memo who` | 15 分钟内谁用过 `memo`、在哪个目录，目录相同或上下级就提醒（不监控文件系统） |
+| 归属 | 每条记录自带 | 每条记忆都知道是谁写的；命令行写记忆时没有默认身份 |
 | 代码修改历史 | `memo history` | 某个文件被哪个 agent、什么时候、在哪条请求的上下文里、用什么工具改过 |
 | 仓库交接点 | `memo recall --facts` | 这个仓库上次做到哪、没做完什么、下一步是什么 |
 | 网页界面 | `memo ui` | 只在本机打开：看 / 搜 / 改记忆，审候选，看交接点和修改历史 |
@@ -29,21 +30,22 @@
 
 ## 装
 
-需要 Node.js 24（作者用的是 24.15，更低的版本没测过）。
+建议 Node.js 24：只实测过 24.15；代码用到了 Node 22 才有的接口，更低的版本肯定不行。
 
 ```bash
-git clone https://github.com/ok392637-netizen/agentmem.git
-cd agentmem
+git clone https://github.com/ok392637-netizen/agentmem.git ~/dev/agentmem   # 要接 dsh 就放这里，见下
+cd ~/dev/agentmem
 npm install
-npm link          # 把 memo 命令放到 PATH 上
+npm link          # 把 memo 命令放到 PATH 上（npm 的全局 bin 目录要在 PATH 里）
 ```
 
-第一次检索会从 Hugging Face 下载两个模型（`Xenova/multilingual-e5-small` 和 `Xenova/bge-reranker-base`，q8 量化；
-作者本机的缓存目录合计约 410 MB），放在 `~/.agentmem/model-cache`，想换位置就设 `AGENTMEM_MODEL_CACHE`。
+第一次检索会从 Hugging Face 下载嵌入模型 `Xenova/multilingual-e5-small`；需要精排时再下载 `Xenova/bge-reranker-base`（都是 q8 量化，
+作者本机两个合计约 410 MB）。默认放在数据目录下的 `model-cache`，想换位置就设 `AGENTMEM_MODEL_CACHE`。
 
 ## 身份（必须先配）
 
-每个 agent 用自己的名字，**没有默认值** —— 记错归属比没有归属更糟。
+每个 agent 用自己的名字。`memo add` / `forget` 这类写操作**没有默认值**，缺身份直接拒绝 —— 记错归属比没有归属更糟。
+（只有三处兜底：`memo ui` 记成 `human`；两个 hook 没带 `--agent` 时按 `claude` 算 —— 这不影响记忆归属，自动记忆记在谁名下，看的是会话记录是哪一家的。）
 
 | Agent | 怎么配 |
 |---|---|
@@ -52,7 +54,7 @@ npm link          # 把 memo 命令放到 PATH 上
 | **kimi** | 配置里没有注入环境变量的地方 → 每次带 `--agent kimi` |
 | **dsh** | 同上 → 每次带 `--agent dsh` |
 
-kimi 和 dsh 把这句写进它们的指令文件即可：**「记忆用 `memo`，每次带 `--agent kimi`」**。
+kimi 和 dsh 把这句写进各自的指令文件即可：**「记忆用 `memo`，每次带 `--agent kimi`」**（dsh 那边写 `--agent dsh`）。
 自己在终端里用时，设一个 `AGENTMEM_AGENT`（比如 `human`）或者带 `--agent`。
 自动记忆和提问前召回还要接 hook，见下文「自动记忆」。
 
@@ -152,9 +154,11 @@ memo pending           # 看待审的 + 被驳回的
 - Codex：`~/.codex/hooks.json` 的 `Stop` 挂 `node "<仓库>/bin/auto.mjs" --agent codex`，`UserPromptSubmit` 挂
   `node "<仓库>/bin/recall-hook.mjs" --agent codex`；然后先跑 `node scripts/codex-hook-trust.mjs --verify`（只对照、不改文件），
   对上了再 `--write` 登记 —— 没登记的 hook 会被 codex 静默跳过（见下面「六个接线上的坑」）。
-- dsh：`node scripts/install-dsh-plugin.mjs`。
+  `--verify` 是拿 codex 配置里**已有**的登记条目验算法；全新的配置里一条都没有时，它验不了什么，只是列出缺哪几条。
+- dsh：`node scripts/install-dsh-plugin.mjs`，再确认 dsh 的 `web/cordis.patch.yml` 里有 `insert: agentmem-dsh-recall`。
+  ⚠️ 插件目前把召回脚本的路径写死成 `~/dev/agentmem/bin/recall-hook.mjs`，仓库不在这个位置时 dsh 的召回会**静默不生效**。
 
-模型配置在 `~/.agentmem/scribes.json`（第一次运行时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
+模型配置在 `~/.agentmem/scribes.json`（第一次跑 `scribe` / `review` / `handoff` 时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
 每家只写 `runner`（用哪种方式叫模型）和 `model`，**命令行由 agentmem 生成**，配置里写不了命令：
 
 | runner | 怎么叫 | 为什么这样 |
