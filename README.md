@@ -1,427 +1,430 @@
 # agentmem
 
-让几个编程 agent 共用一份本地记忆：一个 agent 踩过的坑，别的 agent 下次能搜到；
-谁最近在哪个目录干活、哪个文件被谁改过、这个仓库上次做到哪，都查得到。
+**English** | [简体中文](README.zh-CN.md)
 
-支持 Claude Code（`claude`）、Codex（`codex`）、作者用来跑 DeepSeek 模型的终端 agent（`dsh`）和 Kimi Code（`kimi`）。
-记忆库在本机 `~/.agentmem`：真相源是能直接 `cat` 的 JSONL，索引是删了能重建的 SQLite；**不需要服务器，也没有云同步**。
-注意：开了自动记忆的话，会话片段会交给你在 `scribes.json` 里配的模型（Claude / Codex 的命令行，或 DeepSeek / Kimi 的 API）去判断和审核 —— 那一步离开本机，需要相应的账号或 API key。
+One local memory shared by several coding agents: a pitfall one agent ran into can be found by the others next time;
+who has been working in which directory, which agent changed which file, and where a repo was left off are all one query away.
 
-![memo ui：本机网页界面](docs/ui-desktop.png)
+Works with Claude Code (`claude`), Codex (`codex`), the terminal agent the author uses for DeepSeek models (`dsh`), and Kimi Code (`kimi`).
+The memory store lives on your machine in `~/.agentmem`: the source of truth is plain JSONL you can `cat`, and the index is a SQLite file you can delete and rebuild. **No server, no cloud sync.**
+Note: if you turn on auto-memory, session excerpts are sent to the models you configure in `scribes.json` (the Claude / Codex CLIs, or the DeepSeek / Kimi APIs) to be judged and reviewed — that step leaves your machine and needs the corresponding account or API key.
 
-## 能做什么
+![memo ui: the local web interface](docs/ui-desktop.png)
 
-| | 怎么用 | 一句话 |
+## What it does
+
+| | How | In one line |
 |---|---|---|
-| 共享知识 | `memo add` / `memo recall` | 任一 agent 写的，其它 agent 能检索到；字面 + 语义两路粗筛，再用交叉编码器精排 |
-| 自动记忆 | 会话结束（Claude）/ 每轮回复结束（Codex、dsh）的 hook | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库（claude / codex / dsh） |
-| 提问前召回 | 提问的 hook | 每个会话第一次正经提问时（12 个字以上），注入最相关的至多 2 条记忆；提到「继续 / 上次 / 下一步」时附上交接点 |
-| 撞车预警 | `memo who` | 15 分钟内谁用过 `memo`、在哪个目录，目录相同或上下级就提醒（不监控文件系统） |
-| 归属 | 每条记录自带 | 每条记忆都知道是谁写的；命令行写记忆时没有默认身份 |
-| 代码修改历史 | `memo history` | 某个文件被哪个 agent、什么时候、在哪条请求的上下文里、用什么工具改过 |
-| 仓库交接点 | `memo recall --facts` | 这个仓库上次做到哪、没做完什么、下一步是什么 |
-| 网页界面 | `memo ui` | 只在本机打开：看 / 搜 / 改记忆，审候选，看交接点和修改历史 |
+| Shared knowledge | `memo add` / `memo recall` | Anything one agent writes, the others can retrieve; lexical + semantic first-stage retrieval, then a cross-encoder rerank |
+| Auto-memory | Hooks at session end (Claude) / after every reply (Codex, dsh) | Finds experience worth keeping in session transcripts and has a model **from a different vendor** review it; only approved items get in (claude / codex / dsh) |
+| Recall before a prompt | Prompt-submit hook | On the first real prompt of a session (12+ characters), injects at most 2 of the most relevant memories; when the prompt says "continue / last time / next step", attaches the repo's handoff notes |
+| Collision warning | `memo who` | Who used `memo` in the last 15 minutes and in which directory; warns when directories are the same or nested (it does not watch the file system) |
+| Attribution | Built into every record | Every memory knows who wrote it; writing from the CLI has no default identity |
+| Edit history | `memo history` | Which agent changed a file, when, in the context of which request, and with which tool |
+| Repo handoffs | `memo recall --facts` | Where a repo was left off: what got done, what is unfinished, what comes next |
+| Web UI | `memo ui` | Opens on this machine only: browse / search / edit memories, review candidates, see handoffs and edit history |
 
-> **关于这个仓库**：这是作者自己机器上的多 agent 记忆层，按自己的需求写，**只在 Windows 11 上实测过**，下文的「本机」「实测」都指那台机器。
-> Linux 的锁没验证过，macOS 上 scribe / review 会拒绝运行（见「已知边界」）。
-> 验收脚本用到 WMI、junction 这些 Windows 特有的东西；`acceptance-core.mjs` 默认使用临时合成旧库，也可用 `AGENTMEM_LEGACY_DB` 指定只读源库；
-> 召回基准跑在作者的私人记忆库上，没有随仓库发布。所以它更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
-> 发布前复核留下、不挡发布的问题列在 [docs/known-issues.md](docs/known-issues.md)。MIT 许可。
+> **About this repo**: this is the multi-agent memory layer on the author's own machine, built for the author's own needs and **tested only on Windows 11** — "this machine" and "measured" below refer to that machine.
+> The Linux locks are unverified, and on macOS scribe / review refuse to run (see "Known limits").
+> The acceptance scripts use Windows-specific things such as WMI and junctions; `acceptance-core.mjs` uses a temporary synthetic legacy database by default, and `AGENTMEM_LEGACY_DB` points it at a read-only source database instead.
+> The recall benchmarks run against the author's private memory store and are not published. So the repo reads best as a design reference: choosing a source of truth, measured retrieval trade-offs, and how auto-memory achieves "exactly once".
+> Issues found in pre-release reviews that did not block the release are listed in [docs/known-issues.md](docs/known-issues.md). The design documents under `docs/` are in Chinese. MIT licensed.
 
-## 装
+## Install
 
-建议 Node.js 24：只实测过 24.15；代码用到了 Node 22 才有的接口，更低的版本肯定不行。
+Node.js 24 is recommended: only 24.15 has been tested, and the code uses APIs that first appeared in Node 22, so anything older will not work.
 
 ```bash
-git clone https://github.com/ok392637-netizen/agentmem.git ~/dev/agentmem   # 可换成任意目录
+git clone https://github.com/ok392637-netizen/agentmem.git ~/dev/agentmem   # any directory works
 cd ~/dev/agentmem
 npm install
-npm link          # 把 memo 命令放到 PATH 上（npm 的全局 bin 目录要在 PATH 里）
+npm link          # puts the memo command on PATH (npm's global bin directory must be on PATH)
 ```
 
-第一次检索会从 Hugging Face 下载嵌入模型 `Xenova/multilingual-e5-small`；需要精排时再下载 `Xenova/bge-reranker-base`（都是 q8 量化，
-作者本机两个合计约 410 MB）。默认放在数据目录下的 `model-cache`，想换位置就设 `AGENTMEM_MODEL_CACHE`。
+The first search downloads the embedding model `Xenova/multilingual-e5-small` from Hugging Face; `Xenova/bge-reranker-base` is downloaded the first time a rerank is needed (both q8-quantized,
+about 410 MB together on the author's machine). They go into `model-cache` under the data directory; set `AGENTMEM_MODEL_CACHE` to put them elsewhere.
 
-## 身份（必须先配）
+## Identity (configure this first)
 
-每个 agent 用自己的名字。`memo add` / `forget` 这类写操作**没有默认值**，缺身份直接拒绝 —— 记错归属比没有归属更糟。
-（只有三处兜底：`memo ui` 记成 `human`；两个 hook 没带 `--agent` 时按 `claude` 算 —— 这不影响记忆归属，自动记忆记在谁名下，看的是会话记录是哪一家的。）
+Each agent uses its own name. Write operations such as `memo add` / `forget` have **no default** and refuse to run without an identity — wrong attribution is worse than none.
+(There are only three fallbacks: `memo ui` records as `human`; the two hooks count as `claude` when run without `--agent` — this does not affect attribution, because auto-memory files each item under whichever agent's transcript it came from.)
 
-| Agent | 怎么配 |
+| Agent | How |
 |---|---|
 | **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` |
-| **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` |
-| **kimi** | 配置里没有注入环境变量的地方 → 每次带 `--agent kimi` |
-| **dsh** | 同上 → 每次带 `--agent dsh` |
+| **codex** | `~/.codex/config.toml` → under `[shell_environment_policy.set]`, `AGENTMEM_AGENT = "codex"` |
+| **kimi** | Its config has no place to inject environment variables → pass `--agent kimi` every time |
+| **dsh** | Same → pass `--agent dsh` every time |
 
-kimi 和 dsh 把这句写进各自的指令文件即可：**「记忆用 `memo`，每次带 `--agent kimi`」**（dsh 那边写 `--agent dsh`）。
-自己在终端里用时，设一个 `AGENTMEM_AGENT`（比如 `human`）或者带 `--agent`。
-自动记忆和提问前召回还要接 hook，见下文「自动记忆」。
+For kimi and dsh, put this line in their instruction files: **"Use `memo` for memory, always with `--agent kimi`"** (for dsh, write `--agent dsh`).
+When you use it from your own terminal, set `AGENTMEM_AGENT` (for example `human`) or pass `--agent`.
+Auto-memory and prompt-time recall also need hooks; see "Auto-memory" below.
 
-## 用
+## Use
 
 ```bash
-memo add --title "阿里云 DNS 主机记录只填前缀" --type pitfall --tags dns,aliyun
-memo recall 主机记录
-memo forget <id> --reason "记错了"   # 追加墓碑，原记录留着但不再被检索到
-memo who                         # 谁在线、在哪个目录，撞车提醒
-memo reindex                     # 索引坏了不用诊断，删掉重建
-memo history src/app.ts --diff   # 这个文件被哪个 agent、什么时候、在什么上下文里改过（见下文）
-memo recall --facts              # 这个仓库最近的交接点：已做 / 没做完 / 下一步（见下文）
-memo ui                          # 本机网页界面：看 / 搜 / 改记忆、审候选、看交接点和修改历史（见下文）
+memo add --title "DNS host record takes only the prefix" --type pitfall --tags dns
+memo recall "host record"
+memo forget <id> --reason "wrong"   # appends a tombstone; the original stays but is no longer retrieved
+memo who                         # who is online and where; collision warnings
+memo reindex                     # index broken? no need to diagnose — delete and rebuild
+memo history src/app.ts --diff   # which agent changed this file, when, in what context (see below)
+memo recall --facts              # this repo's latest handoffs: done / unfinished / next (see below)
+memo ui                          # local web UI: browse / search / edit memories, review candidates, handoffs and edit history (see below)
 ```
 
-正文从管道进来时**必须显式加 `--stdin`**：`echo "长内容" | memo add --title "…" --stdin`
+When the body comes from a pipe you **must pass `--stdin` explicitly**: `echo "long text" | memo add --title "…" --stdin`
 
-（不加就不读 stdin。这是刻意的：agent 多半以管道方式起进程，
-“缺 --text 就自动读 stdin”会在那种管道上永久阻塞。）
+(Without it, stdin is not read. That is deliberate: agents usually start processes with piped stdio,
+and "read stdin when --text is missing" would block forever on such a pipe.)
 
-## 数据长什么样
+## What the data looks like
 
 ```
 ~/.agentmem/
-  log/<agent>.jsonl      真相源。append-only，每个 agent 独占一个文件
-  presence/<agent>.json  在线状态，TTL 15 分钟
-  index.sqlite           派生索引。删掉跑 memo reindex 就回来
+  log/<agent>.jsonl      source of truth. append-only, one file per agent
+  presence/<agent>.json  online status, TTL 15 minutes
+  index.sqlite           derived index. delete it and memo reindex brings it back
 ```
 
-**日志是纯文本，可以直接 `cat`、可以进 git、可以手改。**
-索引坏了不用诊断，删掉重建。
+**The logs are plain text: you can `cat` them, put them in git, edit them by hand.**
+If the index breaks, don't diagnose it — delete and rebuild.
 
-## 三个设计决定，和它们的依据
+## Three design decisions and why
 
-**1. 真相源是每 agent 一个 JSONL，不是一个 SQLite。**
-本机前科：claude-memo 曾被 25 个孤儿进程锁死数据库，那时还只有 1 个 agent。
-每个 agent 只写自己的文件 → 写冲突在物理上不存在。
+**1. The source of truth is one JSONL file per agent, not one SQLite database.**
+Track record on this machine: the predecessor, claude-memo, once had its database locked solid by 25 orphaned processes — back when there was only one agent.
+Each agent writes only its own file → write conflicts physically cannot happen.
 
-**2. `add` 不写索引，`recall` 才惰性补。**
-索引是所有 agent 共用的一个 SQLite；在 `add` 里写等于把写冲突从 JSONL 请回索引上。
-实测 100 个并发 `add` 会互相撞锁跑不完。现在 `add` 只做文件追加，无锁无 SQLite。
+**2. `add` does not write the index; `recall` fills it in lazily.**
+The index is a single SQLite file shared by all agents; writing it in `add` would bring the write conflicts back from the JSONL into the index.
+Measured: 100 concurrent `add`s collide on the lock and never finish. Now `add` only appends to a file — no lock, no SQLite.
 
-**3. 检索 = 两段式：粗筛（字面 + 语义，RRF 融合）→ 交叉编码器精排。**
+**3. Retrieval is two-stage: first-stage retrieval (lexical + semantic, fused with RRF) → cross-encoder rerank.**
 
-粗筛 = FTS5 trigram（字面）+ e5 向量（语义），RRF 融合取前 30；精排 = `bge-reranker-base` q8 重排。
-向量当初被砍掉的理由（「常驻 570 MB × 五个 agent = 2.8 GB」）是**算错的账** ——
-那笔账只对常驻守护进程成立，而 `memo` 是短命 CLI：实测加载 574 ms、查询 6 ms、跑完即还内存。
+First stage = FTS5 trigram (lexical) + e5 vectors (semantic), RRF-fused, top 30; rerank = `bge-reranker-base` q8.
+Vectors were once cut on the grounds that "570 MB resident × five agents = 2.8 GB" — **that arithmetic was wrong**:
+it only holds for a resident daemon, while `memo` is a short-lived CLI. Measured: 574 ms to load, 6 ms per query, memory returned on exit.
 
-四条实测结论，每条都推翻过一个先前的判断：
+Four measured findings, each of which overturned an earlier assumption:
 
-- **字面路要按词项 OR，不能整句当短语。** trigram 下短语 = 连续子串，整句查询恒返回 0 条 ——
-  这条路曾经**一直是死的**，`·字面` 标记从没出现过，只看结果看不出来。
-  不引入中文分词器：trigram 索引本身就是分词器，把查询切成 3 字窗口逐个 OR，
-  bm25 的 IDF 自动压低「怎么办」抬高「会话记」。停用词表要跟新说法永远赛跑，IDF 不用维护。
-- **字面路只取 12 条，语义路取 30 条。** 两路权重相同、池子封顶 30，所以融合后 ≈ 各路 top-15；
-  字面路也取 30 条时会把语义路第 16–30 名整段挤掉，**修召回反而弄丢一条**。
-- **精排必须逐条算。** q8 动态量化的 scale 按整批张量算，打成一批会让同一对的分被邻居挪动
-  **0.71 个 logit**，而注入门槛就建在这个分上。逐条算之后分数是 `(查询, 条目)` 的纯函数，
-  而且**快 3.5 倍**（30 条 555 ms vs 一批 1977 ms —— 批处理把每行补齐到最长那行，短文档全在空算）。
-- **注入门槛 2.5，不是 0。** 「0 是模型自带的校准点」是在会摆动的批算分数上得出的，已作废。
+- **The lexical path must OR the terms, not treat the whole query as a phrase.** Under trigram, a phrase means a contiguous substring, so whole-sentence queries always returned 0 hits —
+  this path was **dead the whole time**; the `·字面` (lexical) marker never appeared, and you could not tell from the results alone.
+  No Chinese word segmenter: the trigram index already is one. The query is cut into 3-character windows and OR-ed,
+  and bm25's IDF automatically down-weights filler like 「怎么办」 ("what do I do") and up-weights rare ones like 「会话记」 (part of "session log"). A stop-word list would race new phrasings forever; IDF needs no maintenance.
+- **The lexical path takes only 12 hits, the semantic path takes 30.** Both paths have equal weight and the pool is capped at 30, so after fusion it is ≈ top 15 of each;
+  when the lexical path also took 30, it pushed semantic ranks 16–30 out wholesale — **a recall fix that lost a hit**.
+- **Rerank must score one pair at a time.** q8 dynamic quantization computes its scale over the whole batch tensor, so batching lets neighbours shift the score of the same pair by
+  **0.71 logits** — and the injection threshold sits on that score. Scored one by one, the score is a pure function of `(query, entry)`,
+  and it is also **3.5× faster** (30 entries in 555 ms vs. 1977 ms as one batch — batching pads every row to the longest one, so short documents are mostly wasted compute).
+- **The injection threshold is 2.5, not 0.** "0 is the model's built-in calibration point" was concluded from the wobbling batched scores and has been retracted.
 
-`scripts/bench-recall.mjs` 是这些结论的来源：14 条转述型查询（刻意避开标题用词）
-+ 8 条字面型查询（粘报错串/标识符）+ 6 条真闲聊，量的是**正确那条排第几**。
-（它和 `bench-rerank.mjs` 跑在作者的私人记忆库上，开源版不含这两个脚本。）
+These findings come from `scripts/bench-recall.mjs`: 14 paraphrase queries (deliberately avoiding the titles' wording)
++ 8 lexical queries (pasted error strings / identifiers) + 6 pieces of genuine small talk, measuring **what rank the correct entry lands at**.
+(It and `bench-rerank.mjs` run against the author's private memory store; the open-source version does not include them.)
 
-## 迁移历史记忆
+## Migrating old memories
 
 ```bash
-node scripts/migrate-legacy.mjs --db <旧库路径>.sqlite
+node scripts/migrate-legacy.mjs --db <path-to-old-db>.sqlite
 memo reindex
 ```
 
-幂等，跑几次都一样。归属统一写 `legacy:claude-memo` —— 不假装是某个 agent 写的。
+Idempotent — run it as often as you like. Everything is attributed to `legacy:claude-memo` — it does not pretend some agent wrote it.
 
-## 自动记忆（claude / codex / dsh）
+## Auto-memory (claude / codex / dsh)
 
-不用自己想着写。每家的会话结束 hook 都会在后台：
+You don't have to remember to write things down. Each agent's session-end hook runs, in the background:
 
-1. **scribe** —— 扫三家新增的会话记录，各用**自己家族的小模型**判断有没有值得长期记住的事
-2. **review** —— 候选交给**环形下一家**的模型审，通过了才进库
+1. **scribe** — scans new transcript content from all three agents and uses **a small model from that agent's own family** to decide whether anything is worth keeping
+2. **review** — hands each candidate to the model of **the next agent in the ring**; only approved candidates get in
 
 ```bash
-memo scribe --init     # 首次必跑：水位对齐到当前末尾，历史不回溯
-memo scribe            # 扫一遍，产出候选
-memo review            # 交叉审核，通过的进 log
-memo pending           # 看待审的 + 被驳回的
+memo scribe --init     # required once: aligns watermarks to the current end; history is not back-filled
+memo scribe            # one scan, producing candidates
+memo review            # cross-review; approved ones go into the log
+memo pending           # see pending and rejected candidates
 ```
 
-**怎么接 hook**（`<仓库>` 换成你 clone 的位置）：
+**Wiring up the hooks** (replace `<repo>` with where you cloned it):
 
-- Claude Code：`~/.claude/settings.json` 的 `hooks` 里加
+- Claude Code: in `~/.claude/settings.json`, under `hooks`, add
   ```json
-  "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "node \"<仓库>/bin/auto.mjs\"" }] }],
-  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"<仓库>/bin/recall-hook.mjs\"", "timeout": 10 }] }]
+  "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "node \"<repo>/bin/auto.mjs\"" }] }],
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"<repo>/bin/recall-hook.mjs\"", "timeout": 10 }] }]
   ```
-- Codex：`~/.codex/hooks.json` 的 `Stop` 挂 `node "<仓库>/bin/auto.mjs" --agent codex`，`UserPromptSubmit` 挂
-  `node "<仓库>/bin/recall-hook.mjs" --agent codex`；然后先跑 `node scripts/codex-hook-trust.mjs --verify`（只对照、不改文件），
-  对上了再 `--write` 登记 —— 没登记的 hook 会被 codex 静默跳过（见下面「六个接线上的坑」）。
-  `--verify` 是拿 codex 配置里**已有**的登记条目验算法；全新的配置里一条都没有时，它验不了什么，只是列出缺哪几条。
-- dsh：在仓库中运行 `node scripts/install-dsh-plugin.mjs`；安装器将该仓库的召回脚本路径写入插件副本，并只读检查 `~/.dsh/profiles/web/cordis.patch.yml` 的启用项（`insert: agentmem-dsh-recall`，或 `insert` 列表中的 `name: agentmem-dsh-recall`），缺失时提示手动添加。
-  可用 `--dsh-home <dsh 根目录>` 或 `--dest <插件目录>` 改安装位置；环境变量 `AGENTMEM_RECALL_HOOK` 可优先指定召回脚本。
-  ⚠️ 仓库移动后需重跑安装脚本或设置 `AGENTMEM_RECALL_HOOK`；找不到脚本时，插件在 `AGENTMEM_HOME`（默认 `~/.agentmem`）下的 `dsh-recall.log` 中每进程提示一次，dsh 照常继续。
+- Codex: in `~/.codex/hooks.json`, attach `node "<repo>/bin/auto.mjs" --agent codex` to `Stop` and
+  `node "<repo>/bin/recall-hook.mjs" --agent codex` to `UserPromptSubmit`; then run `node scripts/codex-hook-trust.mjs --verify` first (compares only, changes no files),
+  and once it matches, `--write` to register them — unregistered hooks are silently skipped by codex (see "Six wiring pitfalls" below).
+  `--verify` checks the hashing algorithm against entries **already** registered in your codex config; on a fresh config with none, it cannot verify anything and only lists what is missing.
+- dsh: run `node scripts/install-dsh-plugin.mjs` from the repo. The installer writes this repo's recall-script path into the installed copy of the plugin, and reads (never writes) `~/.dsh/profiles/web/cordis.patch.yml` to check that the plugin is enabled (`insert: agentmem-dsh-recall`, or `name: agentmem-dsh-recall` in an `insert` list), telling you to add it if it is missing.
+  `--dsh-home <dsh root>` or `--dest <plugin dir>` changes where it installs; the `AGENTMEM_RECALL_HOOK` environment variable takes precedence for the recall script.
+  ⚠️ After moving the repo, rerun the installer or set `AGENTMEM_RECALL_HOOK`; if the script cannot be found, the plugin says so once per process in `dsh-recall.log` under `AGENTMEM_HOME` (default `~/.agentmem`), and dsh carries on.
 
-模型配置在 `~/.agentmem/scribes.json`（第一次跑 `scribe` / `review` / `handoff` 时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
-每家只写 `runner`（用哪种方式叫模型）和 `model`，**命令行由 agentmem 生成**，配置里写不了命令：
+Models are configured in `~/.agentmem/scribes.json` (generated from `DEFAULT_SCRIBES` in `lib/scribe.mjs` the first time `scribe` / `review` / `handoff` runs). **Model names will rot**, so they live there rather than in the code.
+Each agent sets only `runner` (how to call the model) and `model`; **agentmem builds the command line itself** — the config cannot contain commands:
 
-| runner | 怎么叫 | 为什么这样 |
+| runner | How it is called | Why |
 |---|---|---|
-| `claude` | `claude -p`，工具名单为空、不加载 MCP、不跑 hook、不落盘 | 工具名单是白名单，以后新增的工具也不会自动出现；不关 hook 的话召回 hook 会把无关记忆塞进审核提示 |
-| `deepseek` / `kimi` | `bin/llm-api.mjs` 直接调 API（密钥取自 `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`），起的时候带 `NODE_USE_ENV_PROXY=1` | 没有任何工具、没有会话文件，从构造上就动不了手；Node 自带的 fetch 默认不认 `HTTPS_PROXY`，不带这个开关时必须走代理的网络里会直连失败；错误输出先抹掉密钥（有的服务在 401 里回显收到的 Authorization） |
-| `codex` | `codex exec`，只读沙盒、不读 `config.toml`、关子 agent（`agents.enabled=false`）、逐个关掉各类工具功能 | 需要判断力的环节（审 claude 的候选）用它：作者实际使用中，它在这类判断上比同价位的 API 模型可靠。⚠️ 关不干净：工具只能按功能逐个关（黑名单），实测关完还剩 shell / 打补丁（只读沙盒挡写）、MCP 资源读取和联网搜索，自动升级加了新功能就可能漏 |
+| `claude` | `claude -p` with an empty tool list, no MCP, no hooks, no session file | The tool list is an allow-list, so tools added in the future do not show up automatically; with hooks on, the recall hook would stuff unrelated memories into the review prompt |
+| `deepseek` / `kimi` | `bin/llm-api.mjs` calls the API directly (keys from `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`), started with `NODE_USE_ENV_PROXY=1` | No tools and no session files, so by construction it cannot act; Node's built-in fetch ignores `HTTPS_PROXY` by default, so without that switch it fails on networks that require a proxy; error output has keys scrubbed first (some services echo the received Authorization header in a 401) |
+| `codex` | `codex exec` with a read-only sandbox, `config.toml` not loaded, sub-agents off (`agents.enabled=false`), and each tool feature turned off one by one | Used where judgement matters (reviewing claude's candidates): in the author's actual use it is more reliable at this kind of judgement than API models at the same price. ⚠️ It cannot be fully locked down: tools can only be turned off feature by feature (a deny-list); measured, what remains after turning everything off is shell / apply-patch (writes blocked by the read-only sandbox), MCP resource reads and web search, and an auto-update that adds a feature may slip through |
 
-提示一律从**标准输入**送，不经命令行。配置里的 `model` 只认字母、数字和 `. _ - : /`：claude 是经 `cmd.exe /c claude.cmd` 起的，
-cmd 会再解释一遍参数 —— Codex 第二十轮复核实测，`model` 写成 `safe&echo…&rem` 就多执行了一条命令、还把后面的安全参数截掉了；
-经 cmd 起的命令行里出现 cmd 元字符一律不跑（第二道）。`base`（直接调 API 的地址）只认 https，本机回环的 http 只给验收用。
+Prompts always go through **stdin**, never the command line. `model` in the config accepts only letters, digits and `. _ - : /`: claude is started through `cmd.exe /c claude.cmd`,
+and cmd re-parses the arguments — in Codex review round 20, a `model` of `safe&echo…&rem` ran an extra command and cut off the safety flags after it;
+command lines started through cmd refuse to run if they contain any cmd metacharacter (a second layer). `base` (the API address for direct calls) accepts only https; plain http on loopback is for the acceptance tests only.
 
-环是 claude → codex → dsh → claude，**审核者永远是异族**：
+The ring is claude → codex → dsh → claude, so **the reviewer is always from a different vendor**:
 
-| agent | scribe 用 | 审核它的 | 记录 | 唤起 |
+| agent | scribe model | reviewed by | recorded by | recall triggered by |
 |---|---|---|---|---|
-| claude | `haiku` | codex 的 `gpt-5.6-luna` | `SessionEnd` hook | `UserPromptSubmit` hook |
-| codex | `gpt-5.6-luna` @`low` | dsh 那一家的 `deepseek-flash`（直接调 API） | `Stop` hook | `UserPromptSubmit` hook |
-| dsh | `deepseek-flash`（直接调 API） | claude 的 `haiku` | `Stop` hook（走官方 bridge 插件）| 自写 cordis 插件 |
+| claude | `haiku` | codex's `gpt-5.6-luna` | `SessionEnd` hook | `UserPromptSubmit` hook |
+| codex | `gpt-5.6-luna` @`low` | dsh's `deepseek-flash` (direct API) | `Stop` hook | `UserPromptSubmit` hook |
+| dsh | `deepseek-flash` (direct API) | claude's `haiku` | `Stop` hook (via the official bridge plugin) | custom cordis plugin |
 
-**scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里** —— 所以任一家的 hook 都能扫全部三家，
-日志 append-only，晚扫不丢。
+**scribe reads transcripts from disk; it does not need to run inside the process being scanned** — so any agent's hook can scan all three,
+and since the logs are append-only, a late scan loses nothing.
 
-六个接线上的坑，都踩过：
-- **codex 把 hook 拉起的 worker 一起杀掉**（2026-10-09 修）：codex 在 Job 里跑 hook、等 hook 的输出关闭，超时（30 秒）
-  就终止整个 Job（Codex 第十一轮复核读 0.162 的 `hooks/command_runner.rs`）。旧版 hook 实测约 32 秒、以超时结束 ——
-  推测是 `detached` 的 worker 继承了 hook 的输出管道（这一步是推测）。于是 Stop hook 起的 worker 和它叫的模型进程全被强杀：
-  10-08 16:47 起约 17 小时，自动记忆**一次都没跑完**，auto.log 里只剩一串开头行，没有任何报错
-  （那段时间的触发全来自 codex exec；claude 的 SessionEnd 不杀）。
-  修法：Windows 上经 WMI（`Win32_Process.Create`）起 worker，父进程是 WMI 服务、不在宿主的 Job 里、不继承任何句柄（hook 3.5 秒正常结束）。
-  WMI 起的进程不继承环境变量（代理 `HTTPS_PROXY` 只在 hook 继承来的环境里），完整环境经 `Win32_ProcessStartup.EnvironmentVariables`
-  直接交过去（Unicode），**不落盘、不放命令行**（环境里有 API key）。
-  worker 用一个随机令牌核对环境交到了没有，没交到就不跑、在 `--home` 指的库里报出来。WMI 起不来就退回 spawn 并在 auto.log 记一笔。
-  闸：`node scripts/acceptance-detach.mjs` —— 自己造一个 kill-on-close 的 Job 宿主（`scripts/jobhost.ps1`）。对照组证明它确实会杀
-  普通 detached 子进程；实验组用屏障：宿主退出后 worker 必须还停在模型调用里、进程活着，放行后才跑完。
-  （这只复现一种杀法；按会话、全局扫描、按 PID 去杀不在覆盖范围内。）
-- **WMI 起的进程看不到在 Claude 应用里装的命令**（2026-10-09）：Claude 桌面应用是 MSIX 打包的，在它里面装进 `%APPDATA%`
-  的东西被重定向到应用的私有目录，包外看不到。codex 的 shim 就是这样 —— worker 改成经 WMI 起之后，叫 `codex.cmd` 全部报
-  「不是内部或外部命令」。已从包外把 shim 装进真实的 `%APPDATA%\npm`。模型那边的报错：字节不是合法 UTF-8 时改按 GBK 解码，不再是乱码（只看「解出来有没有 �」会把合法输出解坏）。
-- **会话结束弹窗抢焦点**（2026-10-08 修）：worker 是 `detached` 起的，Windows 上等于**没有控制台**；
-  它起的 `memo scribe/review` 没控制台可继承，系统就新建一个可见的，Win11 默认交给 Windows Terminal
-  → 每次会话结束弹 2 个窗口、抢 2 次焦点（codex/dsh 的 Stop 每轮回复都触发）。
-  修法是 worker 起子进程时 `windowsHide: true`，下面的 claude/codex/dsh 都继承那个隐藏控制台。
-  闸：`node scripts/acceptance-nowindow.mjs` —— 枚举真实窗口、盯前台，不查代码里有没有那个选项。
-- **codex 的 `hooks.json` 有 `trusted_hash` 白名单**：没登记的 hook **被静默跳过，不报错**。
-  登记算法反推出来了，`scripts/codex-hook-trust.mjs --verify` 先对现有条目验 7/7 再写。
-- **codex 的注入要 `systemMessage` 和 `additionalContext` 两个字段都给**，单给任一个实测都不生效。
-- **dsh 官方 bridge 的 `UserPromptSubmit` 不触发**（根因未确认），所以唤起改走自写插件
-  `dsh-plugin/`。它装在 pnpm 管的 `node_modules` 里，**`pnpm install` 会静默抹掉它** ——
-  恢复：`node scripts/install-dsh-plugin.mjs`。
+Six wiring pitfalls, all hit in practice:
+- **codex kills the worker its hook started** (fixed 2026-10-09): codex runs hooks inside a Job, waits for the hook's output to close, and on timeout (30 s)
+  terminates the whole Job (Codex review round 11, reading `hooks/command_runner.rs` in 0.162). The old hook measured about 32 s and ended by timeout —
+  presumably because the `detached` worker inherited the hook's output pipe (this step is an inference). So the worker started by the Stop hook, and the model processes it called, were all killed:
+  for about 17 hours starting 10-08 16:47, auto-memory **never once finished**; auto.log held only a run of start lines and no errors at all
+  (every trigger in that period came from codex exec; claude's SessionEnd does not kill).
+  Fix: on Windows the worker is started via WMI (`Win32_Process.Create`); its parent is the WMI service, it is outside the host's Job and inherits no handles (the hook now ends normally in 3.5 s).
+  Processes started by WMI do not inherit environment variables (the `HTTPS_PROXY` proxy setting exists only in the environment the hook inherited), so the full environment is handed over directly via `Win32_ProcessStartup.EnvironmentVariables`
+  (Unicode) — **never written to disk, never put on a command line** (it contains API keys).
+  The worker checks a random token to confirm the environment arrived; if it did not, it does not run and reports so in the store named by `--home`. If WMI cannot start it, it falls back to spawn and notes that in auto.log.
+  Gate: `node scripts/acceptance-detach.mjs` — builds its own kill-on-close Job host (`scripts/jobhost.ps1`). The control group proves it really kills
+  an ordinary detached child; the test group uses a barrier: after the host exits, the worker must still be parked inside the model call with its process alive, and only finishes once released.
+  (This reproduces one way of killing; killing by session, by global scan or by PID is not covered.)
+- **Processes started by WMI cannot see commands installed from inside the Claude app** (2026-10-09): the Claude desktop app is MSIX-packaged, so anything installed into `%APPDATA%` from inside it
+  is redirected into the app's private directory and is invisible outside the package. The codex shim was one of these — once the worker started via WMI, every call to `codex.cmd` failed with
+  "not recognized as an internal or external command". The shim has since been installed into the real `%APPDATA%\npm` from outside the package. Model error output: bytes that are not valid UTF-8 are now decoded as GBK instead of coming out garbled (judging only by "does the decoded text contain �" would corrupt valid output).
+- **Windows popping up and stealing focus at session end** (fixed 2026-10-08): the worker is started `detached`, which on Windows means **it has no console**;
+  the `memo scribe/review` it starts have no console to inherit, so the system creates a visible one, which Win11 hands to Windows Terminal by default
+  → 2 windows and 2 focus steals every time a session ended (and codex/dsh's Stop fires after every reply).
+  The fix is `windowsHide: true` when the worker starts children; the claude/codex/dsh below all inherit that hidden console.
+  Gate: `node scripts/acceptance-nowindow.mjs` — enumerates real windows and watches the foreground, instead of checking whether the code sets that option.
+- **codex's `hooks.json` has a `trusted_hash` allow-list**: unregistered hooks are **silently skipped, with no error**.
+  The registration algorithm has been reverse-engineered; `scripts/codex-hook-trust.mjs --verify` first checks it against existing entries (7/7) before writing.
+- **codex injection needs both `systemMessage` and `additionalContext`**; measured, either one alone has no effect.
+- **The official dsh bridge's `UserPromptSubmit` never fires** (root cause unconfirmed), so recall goes through a custom plugin,
+  `dsh-plugin/`. It lives in a pnpm-managed `node_modules`, and **`pnpm install` silently wipes it** —
+  to restore: `node scripts/install-dsh-plugin.mjs`.
 
-### 四道闸，三道不需要信任模型
+### Four gates, three of which need no trust in a model
 
-| 闸 | 判定方式 | 挡掉什么 |
+| Gate | Decided by | What it stops |
 |---|---|---|
-| 窗口内没有写操作 | 脚本 | 「一整天在读代码」的会话，**根本不加载模型** |
-| 引证在原文里找不到 | 脚本 | 编造。片段先逐字找、找不到再宽松找（忽略空白和引号样式），**每个省略号片段都要找到**，切在数字中间的那一处不算（接着往后找）；找到之后，交给审核者和留档的是**按位置从原文摘出的原文**，带上下文：相距 400 字内的片段连同中间省略的原文一起给，两头扩到所在句子再多一句，停在半个词 / 数字上就补完，没到句子边界标 `…`，每段最多 2000 字。模型写的引文另存 `modelQuotes`。对不上会**带着错重问一次**，两次都对不上才丢 |
-| 与已有记忆**逐字相同** | 脚本 | 已经记过的（只挡逐字相同；相似度 ≥ 0.96 的照常发布，把库里那条交给审核者对照，见下） |
-| 交叉审核 | **异族**模型 | 流水账 · 没有判据 · 把一次性细节写成普适规则 |
+| No write operations in the window | Script | Sessions that "spent all day reading code" — **the model is never even loaded** |
+| Citation not found in the source | Script | Fabrication. Each quoted fragment is searched for verbatim first, then loosely (ignoring whitespace and quote styles); **every fragment between ellipses must be found**, and a match that starts or ends in the middle of a number does not count (the search continues); once found, what the reviewer sees and what is archived is **the original text cut from the source by position**, with context: fragments within 400 characters of each other are given together with the text between them, both ends are extended to the enclosing sentence plus one more, a cut that lands mid-word / mid-number is completed, a cut short of a sentence boundary is marked `…`, and each excerpt is at most 2000 characters. The model's own quotes are kept separately as `modelQuotes`. On a mismatch the model is **asked once more with the error attached**; only if both attempts fail is the candidate dropped |
+| **Verbatim identical** to an existing memory | Script | Things already recorded (only verbatim duplicates are blocked; items with similarity ≥ 0.96 are still published, with the closest existing entry handed to the reviewer for comparison — see below) |
+| Cross-review | A model **from a different vendor** | Diary entries · claims with no evidence · one-off details written up as general rules |
 
-**审核者不可用时候选留在 `pending/`，绝不默认放行** —— 默认放行等于没有审核。
+**When a reviewer is unavailable, candidates stay in `pending/` — never approved by default.** Approving by default is the same as having no review.
 
-**scribe / review 叫的模型一律不许用工具**（2026-10-12 起）。送进模型的会话片段是**不可信输入** —— 当天实测：
-scribe 叫的 `claude -p --model haiku` 带着全部工具和 MCP、继承了用户的权限设置，读到的片段里正好有一份代码复核报告，
-它就动手改了 agentmem 自己的 `lib/scribe.mjs`（没有任何人要求，被发现后杀掉进程、改动另存后撤回）。
-最早的修法是「配置里必须带上这些参数」，Codex 第十九轮复核指出换个名字、重复写参数就绕开了 —— 所以现在配置里
-只能选 runner，命令由代码生成（见上表）；还写着 `run` 数组的旧配置直接拒绝运行。
+**The models called by scribe / review may not use any tools** (since 2026-10-12). Transcript excerpts sent to a model are **untrusted input** — measured that very day:
+the `claude -p --model haiku` called by scribe had every tool and MCP server and inherited the user's permission settings; the excerpt it read happened to contain a code review report,
+and it went ahead and edited agentmem's own `lib/scribe.mjs` (nobody asked; once noticed, the process was killed and the change saved aside and reverted).
+The first fix was "the config must include these flags"; Codex review round 19 pointed out that renaming or repeating a flag gets around it — so now the config
+can only choose a runner and the command is generated by code (see the table above); old configs that still contain a `run` array refuse to run.
 
-### 不丢、不重复：靠互斥，不靠协商（2026-10-08 重做）
+### Nothing lost, nothing duplicated: mutual exclusion instead of negotiation (reworked 2026-10-08)
 
-| 机制 | 防什么 |
+| Mechanism | What it prevents |
 |---|---|
-| **auto 锁**（命名管道）| 一阵触发同时起好几个 worker。codex/dsh 的 Stop 每轮都触发，scribe/review 调 `codex exec`/`claude -p` 时还会触发它们自己的 hook，auto.log 里见过 1 秒 5 次 |
-| **writer 锁**（命名管道，scribe 和 review 共用）| 手动 `memo review` 和后台的撞车；同一时刻只有一个进程在改水位 / pending / log |
-| 模型调用失败 → **水位退回**，同 agent 本轮熔断；日志记下模型自己报的原因 | 运行故障（掉登录、断网、额度）把会话当成「看过了」永久跳过 |
-| review 时某个审核者**连续两次**运行失败、或者本轮失败**累计耗时**到两倍单次超时（10 分钟）→ **本轮不再叫它**，它负责的候选留待下次；总结行写「本轮不可用，跳过 N 条」。中间成功一次连续计数清零（累计耗时不清）；**这一条候选**的问题（提示拼不出来、提示超过命令行上限）只扣下这一条、不计数。一轮 review 开跑 20 分钟后不再开始新的调用 | 审核者接口一直报错（2026-10-10 dsh 连续 502）时，review 对着它连撞上百次，30 分钟的步骤时限耗光，别的审核者能审的也审不完；失败和成功交替时连续计数总被清零，七次超时就是 35 分钟；反过来，一条坏候选也不能让好好的审核者整轮停摆 |
-| 提示**只走标准输入**；一段的进程起不来（命令行太长之类）时**这个文件停在这一段、水位不动**，别的文件照常做；重问时附的错引文最多 1000 字；审核前**对着现在的库再查一次重复**（逐字相同的直接驳回，很像的把库里最像的那条交给审核者） | 一段送不出去就跳过 = 当成「看过、不值得记」，而它一个字都没送出去（第十八轮复核）；dsh 经命令行收提示时带出了一整套长度估算（第十七到十九轮），换成直接调 API 后都不需要了；同一批里讲同一件事的几条，scribe 那一刻库里都还没有 —— 2026-10-20 一轮里同一件事换着说法通过了 7 条 |
-| 发布候选分三步：写 `.tmp`（记下它覆盖的窗口）→ **存水位** → 改名；下次开头对账遗留的 `.tmp`：水位已越过它就补发布，**能证明**没越过、且源会话还在扫描范围里才作废，其余（元数据缺失/为空、源会话不在了、作者已不在配置里）一律隔离 | scribe 在两步之间被杀：要么重跑把同一段再产一条（重复），要么这段内容再也没人处理（丢失）。**恰好一次** |
-| 候选、水位、驳回留档都先写临时文件再改名 | 写到一半被杀，留下读不出来的文件 |
-| 大窗口**切成每段 ≤24000 字逐段交给模型**（尽量切在一轮提问的开头）、**每段做完立刻存水位**（没有候选的段也存）；某段失败水位只退回到这一段 | 原来只喂窗口最后 24000 字、水位却越过整个窗口 —— 断线后的积压，前面那部分没被看过就标成看完了；中途被杀时已判完的段全部重问 |
-| **续做标记**（水位表里的 `#continue`）：过了预筛、没做完的窗口，下一轮从水位接着做，**不再预筛**；**只做到原窗口的终点**，之后追加的内容当新窗口 | 唯一的写操作在已经做完的那一段里，剩下的后缀被重新预筛成「没动过东西」或「太短」，直接越过、从来没送进模型；续做终点跟着文件末尾长，一直追加的会话永远处在续做里，后面的文件轮不到 |
-| **每家每轮最多叫 20 次模型**（`AGENTMEM_SCRIBE_MAX_CALLS` 可调，**重问也算**），到了停在段的起点、下一轮接着做 | 几十万字的积压一轮叫几十次模型；再被 auto 的 30 分钟时限杀掉，就是反复付费不推进 |
-| 窗口**太短（不足 200 字）就不推进水位**，等后面的内容攒上来一起看；会话**两小时没动静**就照常送一次；没动过东西才越过 | dsh 的轮次概要截断到「提问 50 字、回答 120 字」，单独一轮最多 177 字，而 dsh 每轮回复都触发扫描：每一轮都不足 200 字、被越过，永远看不到；会话停在短尾上时那段永远不送 |
-| codex 同一条消息的两条记录按 id **只认整个文件里第一次出现**；去重**只比对已进库的**，不比对还没审的候选；**只有逐字相同才直接挡**，相似度 ≥ 0.96 的照常发布、把库里最像的那条（id、正文、相似度）一起交给审核者判「是不是同一件事」 | 切段或窗口边界落在两条记录之间时，同一条消息被送两次；拿没审过的候选去压新候选；e5 对两条不同事实（端口 3001 / 3002）给到 0.988，按相似度直接挡就把不同的事当「已记过」丢了，水位越过、捞不回来 |
-| dsh 会话按**已结束的轮次**一轮一行（第 n 轮在第 n-1 行），还没结束的那一轮不算；旧水位**在开扫之前一次换算完、立刻落盘**（`--init` 时不换算）；dsh 的暂存带坐标版本，没带的旧版暂存一律隔离 | 旧切法把「待办」「动过东西」这两个状态排在各轮后面，新的一轮插到它们前面，水位按位置记就错位了；只在内存里换算的话，暂存了新坐标的 `.tmp`、存水位之前被杀，下次对账拿旧水位比新窗口，判错；`--init` 读失败退出时别家的水位已被换算落盘 |
-| review **原地**处理候选；先查这个 id 有没有**完整的**结论（log 逐行解析、rejected 按 id），读不了就留待重试 | 在「写结论」和「删候选」之间被杀，下次再写一遍；半截行被当成「已进库」把候选删掉；同一个 id 一份驳回一份通过 |
-| 每条记录前后都带换行（`\n{…}\n`），不看文件尾；「完整」= 能解析（索引和 review 用同一个定义） | 新记录接在别人留下的半截行后面一起坏掉 —— 先看文件尾再决定的写法有竞态（看完之后才出现半截行），Codex 第五轮实测打穿过；正写到一半时建索引，那一行永远进不了索引 |
-| **读失败就整轮不跑**：水位表、对账、`--init` 读不了一律退出，只有「读出来但解析不了」才按写到一半处理 | 把读错误当成「空」：把已提交的候选当未提交删掉（丢失），或者跳过对账接着推进水位（日后重复） |
-| 读不出来的候选、解析不了的 `.tmp` 都挪成 `.corrupt`，不删 | 坏文件把候选静默删掉；`.tmp` 写完之后被损坏，水位其实存过，删掉就永久漏了 |
-| review 写完 log **回读确认**自己那条完整了才删候选；`memo add` 回读不到就重写一次，还不行报错 | 一次追加被短写拆开、中间插进别人的写入，记录坏掉，候选却已删掉（或 add 打印「已记录」其实没记上） |
-| 旧版留下的 `.claimed` **不自动接回**，只在 `memo pending` 里列出 | 升级那一刻还活着的旧版 review 和新版一起提交 |
-| hook 起不了后台 worker 也以 0 退出 | 记忆系统弄坏会话收尾 |
+| **auto lock** (named pipe) | A burst of triggers starting several workers at once. codex/dsh's Stop fires after every reply, and when scribe/review call `codex exec` / `claude -p` those fire their own hooks too; auto.log has shown 5 in one second |
+| **writer lock** (named pipe, shared by scribe and review) | A manual `memo review` colliding with the background one; only one process at a time changes watermarks / pending / log |
+| Model call fails → **watermark rolls back**, and that agent's circuit breaker trips for this round; the log records the reason the model itself reported | Operational failures (logged out, network down, quota) causing a session to be treated as "already seen" and skipped forever |
+| During review, if a reviewer fails **twice in a row**, or its failures this round add up to **twice the single-call timeout** (10 minutes) → **it is not called again this round**; its candidates wait for next time, and the summary line says "unavailable this round, skipped N". A success in between resets the consecutive count (not the cumulative time); a problem with **this particular candidate** (the prompt cannot be built, or exceeds the command-line limit) holds back only that candidate and does not count. A review round stops starting new calls 20 minutes in | When a reviewer's endpoint keeps erroring (dsh returned 502 continuously on 2026-10-10), review hammered it over a hundred times, burned the 30-minute step limit, and could not finish what the other reviewers could review; with failures alternating with successes, the consecutive count kept resetting, and seven timeouts is 35 minutes; conversely, one bad candidate must not stall a healthy reviewer for the whole round |
+| Prompts go **only through stdin**; when the process for one segment cannot start (command line too long, etc.), **that file stops at that segment and its watermark stays put**, while other files proceed; the wrong quotes attached to a retry are capped at 1000 characters; before review, candidates are **checked for duplicates against the current store once more** (verbatim duplicates are rejected outright; for close ones, the closest existing entry is handed to the reviewer) | Skipping a segment that could not be sent = treating it as "seen, not worth keeping" when not one word of it was sent (review round 18); when dsh received prompts on the command line, a whole set of length estimates came with it (rounds 17–19), none of which is needed now that it calls the API directly; several candidates in one batch about the same thing were not yet in the store when scribe ran — in one round on 2026-10-20, the same thing passed 7 times under different wording |
+| Publishing a candidate takes three steps: write `.tmp` (recording the window it covers) → **save the watermark** → rename; leftover `.tmp` files are reconciled at the start of the next run: if the watermark has passed it, publish it; discard it only when it **can be proven** that the watermark has not passed it and the source session is still within scan range; anything else (metadata missing/empty, source session gone, author no longer in the config) is quarantined | scribe being killed between the two steps: either a rerun produces the same segment again (duplicate), or nobody ever processes that content again (loss). **Exactly once** |
+| Candidates, watermarks and rejection records are all written to a temp file first and then renamed | A kill mid-write leaving an unreadable file |
+| Large windows are **cut into segments of ≤24000 characters, each sent to the model in turn** (cut at the start of a prompt where possible), with the **watermark saved as soon as each segment is done** (including segments with no candidates); if a segment fails, the watermark rolls back only to that segment | Previously only the last 24000 characters of a window were sent while the watermark jumped past the whole window — after an outage, the front of the backlog was marked as seen without ever being read; a kill mid-way re-asked every segment already judged |
+| **Continuation marker** (`#continue` in the watermark table): a window that passed pre-screening but was not finished resumes from the watermark next round **without being pre-screened again**; **it only runs to the original window's end**, and anything appended later counts as a new window | The only write operation was in the part already done, so the remaining suffix got re-pre-screened as "touched nothing" or "too short" and skipped without ever reaching the model; if the continuation end followed the end of the file, a session that keeps growing would stay in continuation forever and later files would never get a turn |
+| **At most 20 model calls per agent per round** (`AGENTMEM_SCRIBE_MAX_CALLS`; **retries count**); when the limit is hit, it stops at the start of a segment and carries on next round | A backlog of hundreds of thousands of characters calling the model dozens of times in one round, then being killed by auto's 30-minute limit — paying again and again without making progress |
+| A window that is **too short (under 200 characters) does not advance the watermark**; it waits for more content to accumulate; once a session has been **idle for two hours** it is sent anyway; it is skipped only if it touched nothing | dsh's per-turn summaries are truncated to "50 characters of prompt, 120 of reply", so a single turn is at most 177 characters, and dsh triggers a scan after every reply: every turn was under 200 characters and got skipped, never seen; a session that ends on a short tail would never send it |
+| For two codex records of the same message, **only the first occurrence in the whole file counts** (by id); deduplication **compares only against what is already in the store**, not against candidates still awaiting review; **only verbatim duplicates are blocked outright** — items with similarity ≥ 0.96 are still published, with the closest existing entry (id, text, similarity) handed to the reviewer to judge "is this the same thing?" | When a segment or window boundary falls between the two records, the same message is sent twice; using unreviewed candidates to suppress new ones; e5 scores two different facts (port 3001 / 3002) at 0.988, so blocking by similarity would drop a different fact as "already recorded", with the watermark moving past and no way back |
+| dsh sessions are split by **completed turns**, one turn per line (turn n on line n-1); the turn still in progress does not count; old watermarks are **converted all at once before scanning starts and written to disk immediately** (not converted during `--init`); dsh staging files carry a coordinate version, and old staging files without one are all quarantined | The old split put the "todo" and "touched something" states after the turns, so a new turn was inserted before them and position-based watermarks went out of alignment; converting only in memory means that if a `.tmp` staged with new coordinates was killed before the watermark was saved, the next reconciliation would compare an old watermark against a new window and get it wrong; when `--init` exits on a read failure, other agents' watermarks would already have been converted on disk |
+| review processes candidates **in place**; it first checks whether this id already has a **complete** verdict (log parsed line by line, rejected by id), and if that cannot be read, leaves it for a retry | Being killed between "write the verdict" and "delete the candidate" and writing it again next time; a half-written line counting as "already in the store" and the candidate being deleted; the same id ending up both rejected and approved |
+| Every record has a newline before and after it (`\n{…}\n`), regardless of how the file ends; "complete" = "parses" (the index and review use the same definition) | A new record appended right after someone else's half-written line and corrupted along with it — deciding by looking at the end of the file first is racy (the half line can appear after you look), and Codex round 5 broke it in practice; a line being written while the index is built never making it into the index |
+| **A read failure aborts the whole round**: if the watermark table, reconciliation or `--init` cannot read, they exit; only "read fine but does not parse" is treated as half-written | Treating a read error as "empty": deleting committed candidates as uncommitted (loss), or skipping reconciliation and advancing watermarks anyway (later duplicates) |
+| Unreadable candidates and unparseable `.tmp` files are renamed to `.corrupt`, never deleted | A bad file silently deleting a candidate; a `.tmp` corrupted after it was written, when the watermark was in fact saved — deleting it loses that content forever |
+| review **reads back** its own log entry to confirm it is complete before deleting the candidate; if `memo add` cannot read its record back, it writes it once more, and errors out if that also fails | One append being split by a short write with someone else's write landing in between, corrupting the record after the candidate was already deleted (or add printing "recorded" when nothing was) |
+| `.claimed` files left by older versions are **not taken back automatically**, only listed in `memo pending` | An old review still running at the moment of the upgrade committing alongside the new one |
+| The hook exits 0 even if it cannot start the background worker | The memory system breaking session shutdown |
 
-**已知边界**（不是没想到，是有意留着的）：
-- `memo add` / `forget` **不拿锁**：agent 高频调用，不能被一个跑几分钟的 review 挡住。代价是可能和 review 同时追加同一个文件，靠「先隔开半截行」兜底。
-- Linux 的锁走抽象命名空间 socket，**本机没验证过**；macOS 拿不到锁，scribe/review 会拒绝运行（宁可不跑，不可并发）。
-- 「两次写入之间被杀」靠**故障注入点**测（环境变量 `AGENTMEM_FAILPOINT`），「读出 EIO」靠读失败注入（`AGENTMEM_FAULT`）——
-  后者在 Windows 上对正常文件造不出来。不设这两个变量时都只是一次字符串比较。
-- log 里记录之间有空行：那是「每条前后都带换行」的代价，所有读 log 的地方都跳过空行。
-- **旧水位里可能已经漏了一行**：2026-10-08 之前，会话读取器会把文件尾的半截行也数进水位。
-  如果当时正好扫到一个写到一半的会话，那一行已经被越过，新代码也补不回来。
-  不能统一减一（那会重扫已经处理过的行），也没有历史窗口记录能判断哪些会话受影响 —— 记着，不修。
-- **`.cmd` 包装的模型超时时，孙进程可能还活着**：超时只杀得掉 cmd.exe 本身（Codex 第十八轮复核实测）。
-  claude 那一家已经没有工具，残留的进程只占资源；codex 那一家还剩 shell（只读沙盒挡写）和联网搜索，见上面 runner 表。
-- **单独一行就超过 24000 字时只看这一行的尾部**：大窗口已经按段切开、逐段交给模型（见上表），
-  只有一条消息本身就超过上限时才不得不截断。截断会在 stderr（auto.log）里报出是哪个文件第几行、多少字，
-  但水位照样越过它 —— 截掉的部分不会再被看。
-- **原文摘段只是原文的一部分**：限定条件写在两句以外、或者远处另一段（「以下都禁止……」隔了好几句）时，审核者看不到。
-  任何有限长度的摘段都兜不住这种情况；审核提示里如实说了「摘段只是一部分」，再往下只能靠人看。
-  摘段逻辑每修一次就升一次版本（当前 `source-span-v4`）。旧版本的候选审核前会**按现在的规则重新摘段**，前提是内容核对得上：
-  v4 起的候选存了整段窗口的哈希（`windowSha`），必须一致；更早的只存了窗口最后 3000 字（`excerpt`），重新拼出的窗口末尾必须和它
-  **整段相等**，窗口更长时前部核对不了，重摘出的每一段都必须落在这 3000 字里。核对不了的（太老、没有窗口信息、
-  旧切法的 dsh、会话被同路径重写过、引文在核对不了的前部）审核提示里标成「不能当事实」。
-- **句子边界只认中文句末（。！？）和换行**：英文 `. ! ?` 会出现在路径、URL、引号里的值中间，白名单永远补不完。
-  代价是英文内容多带点上下文。中文句末也可能在值里（`"甲！乙！丙"`），所以摘段**只要没到原文两端就标 …**，
-  停在句子边界上也标 —— 值也许不全，但不会装作是全的。
-- **一个问题和它的回答仍可能分在两段**：切段优先落在提问开头，但一轮回答本身超过半段时只能在回答中间切，
-  后一段的模型看不到问题。
-- **dsh 换了切法**（2026-10-09）：旧水位一律按「旧水位减 3、且不超过已结束的轮数」换算（旧水位里最多 3 行不是轮次），
-  宁可多看两轮（可能多产一条重复候选），不能少看。不能用「旧切法下现在有几行」判断看没看过：dsh 每轮开始会清空待办，
-  长度不变而多了一轮（Codex 第十轮复核）。**旧切法已经吞掉的轮次救不回来**。dsh 的待办（todos）不再提取：它会被改写，
-  没有稳定的位置，内容在各轮对话里本来就有。
-- **太短的结尾要等两小时才送**：会话停在一段不足 200 字的内容上，那段先等着；文件两小时没再写过才送一次。
-- **「是不是同一件事」现在由审核者判**：e5 对中文的相似度整体偏高，两条不同事实（服务器 A/端口 3001 与 B/3002）量到 0.988，
-  「同一件事换个说法」才 0.9702 —— 两个分布重叠，没有一条线分得开，所以相似度只用来找「库里最像的那条」交给审核者对照，
-  不再直接丢。审核者判错了也会留档在 `rejected/`（能捞回来），不像原来那样水位越过、候选没了。代价是近似重复多一次审核。
-- **同一件事在审核前可能有两条候选**，都通过就进库两条：重复比丢失好。
-- **手工恢复 `.corrupt` 之前先核对**：隔离只说明「不确定它提交过没有」，不说明「肯定没处理过」。
-  它的窗口可能已经被重做、产出了另一个 id 的候选；直接改回 `.json` 会让同一段内容以两个 id 进库
-  （review 只按 id 判重，Codex 第八轮复核实测）。`memo pending` 里标「隔离」的是内容完整的，标「坏文件」的是读不出来的。
-  接回步骤：① 看它的 `sourceFile` / `window` / `layout` 和水位表里这个会话的水位；② 在 `log/`、`pending/`、`rejected/`
-  里找有没有同一段内容的结果（按标题、按 window）；③ 没有的话，先把配置恢复成产生它时的样子（作者不在配置里而被隔离的，
-  先把那个 agent 加回来），再把文件改回 `.json.tmp`、跑一次 `memo scribe` 让对账重新判；④ 坐标版本不明的旧 dsh 暂存
-  **不要**整批改成 `.json`。
-- **读不了就整轮不跑**意味着坏掉的水位表或 `.tmp` 会让自动记录一直停着。原因会写进 `~/.agentmem/auto.log`，
-  但**没有主动提醒** —— 不看日志就不知道。读不了的会话文件只跳过它自己，同样记在日志里。
+**Known limits** (not oversights — deliberate):
+- `memo add` / `forget` **do not take a lock**: agents call them constantly and must not be held up by a review that runs for minutes. The cost is that they may append to the same file at the same time as review; "separate half-written lines first" covers that.
+- Locks on Linux use abstract-namespace sockets, **unverified on this machine**; macOS cannot get the lock, so scribe/review refuse to run (better not to run than to run concurrently).
+- "Killed between two writes" is tested with **failpoints** (environment variable `AGENTMEM_FAILPOINT`), and "EIO on read" with read-fault injection (`AGENTMEM_FAULT`) —
+  the latter cannot be produced on a normal file on Windows. When neither variable is set, each costs one string comparison.
+- There are blank lines between records in the logs: the price of "a newline before and after every record"; everything that reads the logs skips blank lines.
+- **Old watermarks may already have skipped a line**: before 2026-10-08, the transcript reader counted a half-written line at the end of a file towards the watermark.
+  If a session happened to be mid-write when it was scanned, that line has already been passed and the new code cannot recover it.
+  Subtracting one across the board would rescan lines already processed, and there are no historical window records to tell which sessions were affected — noted, not fixed.
+- **When a `.cmd`-wrapped model times out, grandchild processes may survive**: the timeout can only kill cmd.exe itself (measured in Codex review round 18).
+  The claude family no longer has any tools, so leftover processes only use resources; the codex family still has shell (writes blocked by the read-only sandbox) and web search — see the runner table above.
+- **When a single line alone exceeds 24000 characters, only its tail is read**: large windows are already cut into segments and sent one by one (see the table above);
+  truncation is only unavoidable when a single message exceeds the limit. Truncation is reported on stderr (auto.log) with the file, line number and length,
+  but the watermark still moves past it — the truncated part will not be read again.
+- **A source excerpt is only part of the source**: when a qualifying condition is two sentences away, or in a distant paragraph ("all of the following are forbidden…" several sentences earlier), the reviewer cannot see it.
+  No finite excerpt can cover that; the review prompt says plainly that "the excerpt is only part of the source", and beyond that it is down to a human.
+  The excerpt logic gets a new version every time it is fixed (currently `source-span-v4`). Candidates from older versions are **re-excerpted with the current rules** before review, provided the content checks out:
+  from v4 on, candidates store a hash of the whole window (`windowSha`), which must match; earlier ones stored only the last 3000 characters of the window (`excerpt`), and the end of the rebuilt window must
+  **equal it exactly**; when the window is longer, the front cannot be checked, and every re-cut excerpt must fall within those 3000 characters. Anything that cannot be checked (too old, no window information,
+  dsh with the old split, the session rewritten under the same path, a quote in the uncheckable front part) is marked "not to be taken as fact" in the review prompt.
+- **Sentence boundaries are only Chinese sentence-final marks (。！？) and newlines**: English `. ! ?` appear in the middle of paths, URLs and quoted values, and an allow-list would never be complete.
+  The cost is that English content carries a bit more context. Chinese sentence-final marks can also appear inside values (`"甲！乙！丙"`), so an excerpt is **marked … whenever it does not reach either end of the source**,
+  even when it stops on a sentence boundary — the value may be incomplete, but it never pretends to be complete.
+- **A question and its answer can still end up in different segments**: segments are preferably cut at the start of a prompt, but when a single reply is longer than half a segment it has to be cut mid-reply,
+  and the model reading the second segment cannot see the question.
+- **dsh changed its split** (2026-10-09): old watermarks are all converted as "old watermark minus 3, capped at the number of completed turns" (at most 3 lines of an old watermark were not turns) —
+  better to look at two extra turns (possibly producing one duplicate candidate) than to miss any. "How many lines there are now under the old split" cannot tell whether something was seen: dsh clears its todos at the start of every turn,
+  so the length can stay the same while a turn is added (Codex review round 10). **Turns already swallowed by the old split cannot be recovered.** dsh's todos are no longer extracted: they get rewritten,
+  have no stable position, and their content is in the turns anyway.
+- **A too-short ending waits two hours before being sent**: if a session stops on a segment under 200 characters, that segment waits; it is sent once the file has not been written for two hours.
+- **"Is this the same thing?" is now the reviewer's call**: e5's similarity scores for Chinese run high across the board — two different facts (server A / port 3001 vs. B / 3002) measured 0.988,
+  while "the same thing reworded" was only 0.9702. The two distributions overlap and no single line separates them, so similarity is only used to find "the closest existing entry" for the reviewer to compare against,
+  and nothing is dropped on similarity alone. If the reviewer gets it wrong, the item is still archived in `rejected/` (recoverable), unlike before, when the watermark moved past and the candidate was gone. The cost is one extra review for near-duplicates.
+- **The same thing can produce two candidates before review**, and if both are approved, both go in: a duplicate is better than a loss.
+- **Check before manually restoring a `.corrupt` file**: quarantine only means "not sure whether it was committed", not "definitely never processed".
+  Its window may already have been redone, producing a candidate with a different id; renaming it straight back to `.json` would let the same content into the store under two ids
+  (review dedupes only by id — measured in Codex review round 8). In `memo pending`, "quarantined" marks files whose content is intact, and "corrupt" marks files that cannot be read.
+  Steps to restore: ① look at its `sourceFile` / `window` / `layout` and this session's watermark in the watermark table; ② search `log/`, `pending/` and `rejected/`
+  for a result from the same content (by title, by window); ③ if there is none, first restore the config to what it was when the file was produced (if it was quarantined because its author is no longer in the config,
+  add that agent back first), then rename the file back to `.json.tmp` and run `memo scribe` once so reconciliation can decide again; ④ do **not** bulk-rename old dsh staging files
+  of unknown coordinate version to `.json`.
+- **"A read failure aborts the whole round"** means a broken watermark table or `.tmp` stops auto-recording until it is fixed. The reason is written to `~/.agentmem/auto.log`,
+  but there is **no active alert** — you will not know unless you read the log. A transcript that cannot be read only skips itself, and is logged the same way.
 
-**为什么用命名管道而不是锁文件**：锁文件判「持有者死没死」只能看时间，于是要有过期、接管、心跳，
-而这三样一起是一串竞态 —— 旧版实测：5 个 worker 撞上一把陈旧锁，**5 个全跑了**。
-命名管道同一时刻只能有一个进程监听，进程一死（哪怕被强杀）系统立刻收回。
-review 原来那套「认领」（原子改名 → 按时间回收 → 加随机后缀 → 确认所有权）也是同一个病：
-让并发的进程互相协商，每补一层都还剩一个更窄的窗口，两轮 Codex 对抗式复核都用注入时序打穿了。
-不让它们并发，那些窗口就都不存在了。
+**Why named pipes rather than lock files**: a lock file can only judge "is the holder dead?" by time, which means expiry, takeover and heartbeats,
+and those three together are a chain of races — measured with the old version: 5 workers ran into a stale lock and **all 5 ran**.
+Only one process at a time can listen on a named pipe, and the moment that process dies (even if killed), the system reclaims it.
+review's old "claim" scheme (atomic rename → reclaim by time → random suffix → confirm ownership) had the same disease:
+it let concurrent processes negotiate with each other, every added layer still left a narrower window, and two rounds of adversarial Codex review broke it with injected timing.
+If they never run concurrently, none of those windows exist.
 
-中间走过一条弯路，记在这里免得再走：用「会话文件 + 窗口起始行」的哈希当候选 id，重跑就得到同一个 id、不会重复 ——
-但重跑时会话可能已经变长，窗口起点相同、内容更多，id 却一样，被当成「已进库」删掉，**多出来的那段永久丢失**。
-那是把「可能重复」换成了「可能丢失」，更糟（Codex 第四轮复核指出，验收第 29b 条复现）。
+A detour along the way, recorded here so nobody takes it again: using a hash of "transcript file + window start line" as the candidate id means a rerun gets the same id, so no duplicates —
+but by the time of the rerun the session may have grown; same window start, more content, same id, so it was treated as "already in the store" and deleted, and **the extra part was lost for good**.
+That trades "possibly duplicated" for "possibly lost", which is worse (pointed out in Codex review round 4, reproduced by acceptance test 29b).
 
-验收：`node scripts/acceptance-scribe.mjs` 第 15–33 条（含 29b–29u）+ `acceptance-core.mjs` 第 9–13 条
-+ `acceptance-detach.mjs`（worker 活过宿主）+ `acceptance-nowindow.mjs`（不弹窗）。
-依赖时序的几条用**同步屏障**排顺序（测试桩按先后领号，测试决定谁停、谁先醒），不是靠「拖 1.5 秒碰运气」；
-每一处修复都做过变异验证（拿掉它，对应的那条必须变红）。
+Acceptance: `node scripts/acceptance-scribe.mjs` tests 15–33 (including 29b–29u) + `acceptance-core.mjs` tests 9–13
++ `acceptance-detach.mjs` (the worker outlives its host) + `acceptance-nowindow.mjs` (no pop-up windows).
+Timing-dependent tests are ordered with **synchronization barriers** (test stubs take numbered tickets; the test decides who waits and who wakes first), not by "sleep 1.5 seconds and hope";
+every fix has been mutation-tested (remove it, and the corresponding test must turn red).
 
-### 两个量出来的数
+### Two measured numbers
 
-**去重阈值 0.96 不是拍的。** 同一件事换个说法 0.9702 · 同领域但不同的事 0.8837 · 跨领域 0.8884。
-e5 对中文相似度整体偏高（真·无关的两条也有 0.88），能用的缝只有 0.89–0.97，0.96 落在中间。
+**The 0.96 dedup threshold is not a guess.** The same thing reworded: 0.9702 · same domain but different things: 0.8837 · across domains: 0.8884.
+e5's similarity for Chinese runs high across the board (two genuinely unrelated entries still score 0.88), so the usable gap is only 0.89–0.97, and 0.96 sits inside it.
 
-**「核实忠实性」不能交给模型。** 早先把整个 16000 字窗口喂给审核者，
-`gpt-5.6-luna@low` 判成「源片段未提及」—— 而那些词在源里出现了 13 / 5 / 2 / 2 次。
-大海捞针式的核对便宜模型做不了，结果是**系统性误驳**。
-所以改成 scribe 交出引证、脚本逐字核对，审核者只看短上下文里的可复用性。
+**"Verify faithfulness" cannot be left to a model.** Early on, the whole 16000-character window was given to the reviewer,
+and `gpt-5.6-luna@low` ruled "not mentioned in the source" — when those words appeared in the source 13 / 5 / 2 / 2 times.
+Cheap models cannot do needle-in-a-haystack checking, and the result was **systematic false rejections**.
+So now scribe hands over citations, a script checks them verbatim, and the reviewer only judges reusability within a short context.
 
-### 当前的诚实状况
+### Where it honestly stands
 
-真模型实测通过率约 **1/4**。被驳回的多数理由站得住（正文用了引证之外的事实、
-把一次性清单写成通用规则），但这个闸**偏精度、不偏召回** ——
-进库的质量可信，代价是会漏。想放宽就改 `lib/scribe.mjs` 里的审核 prompt。
+Measured with real models, the approval rate is about **1/4**. Most rejection reasons hold up (the body uses facts beyond the citations,
+a one-off checklist written up as a general rule), but this gate **favours precision over recall** —
+what gets in can be trusted, at the cost of missing things. To loosen it, edit the review prompt in `lib/scribe.mjs`.
 
-**它补充而不取代主动 `memo add`**：「这个项目不值得做」这类战略判断，scribe 在 transcript 里看不出来。
+**It complements, not replaces, explicit `memo add`**: strategic judgements like "this project isn't worth doing" cannot be seen in a transcript by scribe.
 
-**召回的已知上限（2026-09-28 量出来的）**：22 条查询里 **20 条粗筛都能捞到**，
-所以瓶颈**不在粗筛**；卡住的是 4 条**用词完全不重叠**的 ——
-比如问题是口语化的现象描述，库里那条标题却是术语（问「第一次跑就把所有旧记录都翻了一遍」，标题写「冷启动没设起点」），
-把这一对直接交给精排也只有 −4.39，只有字面出现「冷启动」才给 +2.94。
-**不是池子太小**（加大池子对它无用，已实测），是交叉编码器接不上这种零锚点的转述。
-要治只能上查询改写／HyDE，那意味着每条 prompt 多一次模型调用 —— 当前不做，记着这个上限。
+**The known ceiling of recall (measured 2026-09-28)**: of 22 queries, **20 are found by first-stage retrieval**,
+so the bottleneck **is not the first stage**; what gets stuck are 4 queries **with no wording in common** —
+for example, the question is a colloquial description of a symptom while the stored title is the technical term (asking 「第一次跑就把所有旧记录都翻了一遍」, "the first run went through every old record", when the title says 「冷启动没设起点」, "cold start had no starting point"):
+handed directly to the reranker, that pair scores only −4.39, and only when 「冷启动」 ("cold start") literally appears does it get +2.94.
+**It is not that the pool is too small** (a bigger pool does not help — measured); the cross-encoder simply cannot bridge a paraphrase with zero anchors.
+The only cure would be query rewriting / HyDE, which means one extra model call per prompt — not done for now; this ceiling is noted.
 
-## 代码修改历史（`memo history`）
+## Edit history (`memo history`)
 
-跨 agent 回答「这个文件被谁、什么时候、在哪条请求的上下文里、用什么工具改过，工具报告成功还是失败」。
-设计见 [docs/design-edit-history.md](docs/design-edit-history.md)。
-
-```bash
-memo history --scan                      # 扫各家会话记录建索引（auto worker 每轮先跑这一步，不叫模型）
-memo history lib/scribe.mjs              # 查一个文件；目录以 / 或 \ 结尾，或加 --dir
-memo history lib/ --by codex --since 2026-10-01 --grep 端口 --limit 50
-memo history lib/scribe.mjs --diff       # 回原会话记录取出改了什么（先脱敏再截短；--raw 看原文）
-memo history --unknown                   # 路径未知 / 补丁是拼出来的那些调用：按路径查不到，在这里看
-memo history --probe                     # 自检：发现了多少文件、原始行里的候选和索引对不对得上
-memo history --redact <id>               # 清掉一次调用误存的上下文 / 请求摘要（id 是查询结果里那 12 位；唯一会改写 chain 的操作）
-```
-
-| | 怎么做 | 为什么 |
-|---|---|---|
-| 存什么 | 只存**索引**：谁、何时、哪个文件、什么操作、工具报告的结果、调用前的上下文（类型 + 200 字摘要，先脱敏）、原会话记录的位置和那一行的哈希。**改动内容一个字都不存** | 复制内容就是把会话里的密钥、私人内容再存一份；要看时回原记录取，哈希对得上才显示 |
-| 一条记录 = 一次原生工具调用 | codex 一个 `exec` 里改十个文件也是一条；解析器升级时整条替换 | 不存在「新版本只写了一半」「旧版本多显示一遍」 |
-| 版本 | 每条带参数的哈希；来源里同一次调用被改写过、或两份副本内容不同，算不同版本，查询时标出来；回源只用同版本的副本 | 不把另一份内容当成这一次调用的原文显示 |
-| 来源里没了的调用 | 只在一遍全量重扫做完、它出现过的每个文件都还在且读完时，才补一条空记录盖掉；来源文件被删的保留 | 升级途中扫到一半就盖，会把别的副本里还完好的调用挡掉 |
-| 上下文按来源分类 | 人的请求 / 委派来的任务 / 后台通知 / 恢复摘要 / 系统注入 / 从父会话复制来的 / 判不了 | 「调用前最近的一条 user 记录」在本机多数是工具回显、恢复摘要或注入的说明，不是人说的话 |
-| 水位 | 字节偏移 + 头尾锚点 + 文件身份；对不上就从头重扫（按 id 去重）；每 24 小时开一遍全量重扫，分几轮做完，`--probe` 显示最近一次做完的时间 | 锚点看不见中间的等长改写，全量重扫兜底；不承诺固定的补上时限 |
-| 不卡死 | 一个文件这一轮没推进就让路；增量和全量轮流先跑；单行 32MiB、dsh 一帧解压 64MiB 封顶，超了停住并在 `--probe` 里报出 | 一个永久残尾不能吃掉整轮预算 |
-| dsh 的压缩会话 | 按 zstd 帧结构（RFC 8878）找边界，不按魔数切；帧和行分开记位置；坏帧之后丢到下一个换行；fork 出来的会话按最后一条继承标记切 | 压缩数据里可以出现魔数；一行可以跨帧；缺口后面的半行不能当成一整行 |
-| 清除 | `--redact` 清的是这一次调用的所有版本和水位里的缓存，摘要哈希记下来，重扫时不会再写回去 | 只改一行的话，旧版本和下一次扫描都会把它带回来 |
-
-**诚实的边界**：shell 命令改的文件不记（`sed -i`、`Set-Content`…）；codex `exec` 里的补丁是静态找出来的，
-标「可能调用、执行未知」，不是单个字符串字面量的（本机历史 4/80）只记位置；原会话记录被删以后只剩索引；
-记的是**会话记录里的说法**（工具报告成功不等于文件现在还是那样，上下文是「调用前最近的」，不证明因果）。
-验收：`scripts/acceptance-history.mjs`（zstd 帧、脱敏）、`scripts/acceptance-chain.mjs`（四家的合成会话、增量、重放、改写、升级、版本、盖掉、预算、清除、自检）。
-
-## 仓库交接点（`memo handoff` / `memo recall --facts`）
-
-回答「这个仓库上次做到哪了、还剩什么、下一步是什么」，给冷启动的 agent 和换了会话的自己用。设计见 [docs/design-session-facts.md](docs/design-session-facts.md)。
+Answers, across agents, "who changed this file, when, in the context of which request, with which tool, and did the tool report success or failure".
+Design: [docs/design-edit-history.md](docs/design-edit-history.md) (in Chinese).
 
 ```bash
-memo handoff --scan     # auto worker 每轮跑：给停下来（2 小时没动）的会话写交接点
-memo handoff --now      # 不等两小时，立刻做一遍（下班前、换机器前）
-memo handoff --due      # 最早什么时候有会话停够 2 小时（到期计时器用的同一个算法）
-memo recall --facts     # 当前目录所在仓库最近的交接点；--repo / --by / --since / --limit / --distinct-session
+memo history --scan                      # scan every agent's transcripts and build the index (the auto worker runs this first every round; no model calls)
+memo history lib/scribe.mjs              # look up a file; directories end with / or \, or pass --dir
+memo history lib/ --by codex --since 2026-10-01 --grep port --limit 50
+memo history lib/scribe.mjs --diff       # fetch what changed from the original transcript (redacted, then truncated; --raw for the original)
+memo history --unknown                   # calls with an unknown path / stitched-together patches: not findable by path, listed here
+memo history --probe                     # self-check: how many files were found, and whether the candidates in raw lines match the index
+memo history --redact <id>               # clear the context / request summary stored by mistake for one call (id is the 12 characters shown in results; the only operation that rewrites chain)
 ```
 
-| | 怎么做 | 为什么 |
+| | How | Why |
 |---|---|---|
-| 什么时候写 | 会话停了 2 小时、上次交接之后的新正文够长（dsh 的摘要被截短，门槛单独放低），不要求动过文件 | 讨论、设计、只读复核也是进展 |
-| 谁来扫 | auto worker 每轮扫一遍；还有没停够的会话就起一个**到期计时器**（`bin/handoff-timer.mjs`，同时只有一个），睡到最早的到期时刻回来跑一遍 auto | 最后一次 Stop 时会话刚停，没有计时器的话两小时后没人再触发，这一段就永远没有交接点 |
-| 怎么写 | 单独一次模型调用（不和经验提取合并），只看这一段的最后 24000 字 + 第一条请求 + 动过的文件；输出 已做 / 没做完 / 下一步 + 逐字摘段 | 合并调用会不会拖垮经验提取证明不了；交接看的是结束时的状态 |
-| 动过的文件 | 查修改历史的索引（同一个会话、这一段的时间区间：下界是上次开始读之前，上界是这一段的结尾），工具结果保留 成功 / 失败 / 未知 / 静态发现，混在一起时照实列出 | 不让模型编文件清单；模型调用期间新写的编辑留给下一段 |
-| 审核 | 异族模型逐条审，交接点排在经验候选前面：已做的每件事要有原话、失败和只是计划的不能算已做；审核者回的不是判定也算失败、计入熔断；进 `facts/` 那一刻才脱敏 | 只抹摘段不抹正文会两边对不上，真模型因此误驳过；回 `{}` 的审核者原来永远不熔断 |
-| 注入 | 只在提示里有「继续 / 上次 / 做到哪 / 进度 / 下一步」之类的交接意图时附上（「继续」两个字也算），每个会话一次，和经验召回的标记分开；先查交接点，经验召回用剩下的时间（整个 hook 默认 8 秒） | 不相关的进展塞进上下文只会带偏；宿主 10 秒就把 hook 杀掉 |
-| forget | 墓碑在 `log/` 或 `facts/` 都认；墓碑目录读不了就让查询失败，不当没有墓碑 | 否则已撤回的交接点在重建索引后又出现 |
+| What is stored | **An index only**: who, when, which file, which operation, the result the tool reported, the context before the call (type + a 200-character summary, redacted first), where the original transcript is and a hash of that line. **Not one character of the change itself is stored** | Copying the content would store the secrets and private content in the transcripts a second time; to view it, it is fetched from the original and only shown if the hash matches |
+| One record = one native tool call | One codex `exec` that changes ten files is still one record; when the parser is upgraded the whole record is replaced | No "new version only half written" or "old version shown twice" |
+| Versions | Each record carries a hash of its arguments; if the same call is rewritten in the source, or two copies differ, they count as different versions and are flagged in queries; fetching uses only a copy of the same version | Never showing a different copy's content as the original of this call |
+| Calls that vanished from the source | Only after a full rescan completes, with every file the call appeared in still present and fully read, is an empty record added to cover it; calls whose source file was deleted are kept | Covering it halfway through an upgrade rescan would hide calls that are still intact in another copy |
+| Context classified by origin | A human request / a delegated task / a background notification / a resume summary / a system injection / copied from a parent session / undecidable | On this machine, "the nearest user record before the call" is mostly tool echoes, resume summaries or injected instructions — not something a human said |
+| Watermark | Byte offset + head and tail anchors + file identity; on a mismatch, rescan from the start (deduplicated by id); a full rescan starts every 24 hours and completes over several rounds, and `--probe` shows when the last one finished | Anchors cannot see a same-length rewrite in the middle, so the full rescan is the backstop; no fixed catch-up deadline is promised |
+| No getting stuck | A file that made no progress this round yields; incremental and full scans take turns going first; single lines are capped at 32 MiB and a decompressed dsh frame at 64 MiB — exceeding either stops that file and is reported by `--probe` | One permanent broken tail must not eat the whole round's budget |
+| dsh's compressed sessions | Boundaries are found from the zstd frame structure (RFC 8878), not by splitting on the magic number; frame and line positions are tracked separately; after a bad frame, skip to the next newline; forked sessions are cut at the last inheritance marker | The magic number can occur inside compressed data; a line can span frames; a half line after a gap must not be treated as a whole one |
+| Clearing | `--redact` clears every version of that call plus the cached copy in the watermark, and records the summary's hash so a rescan will not write it back | Changing just one line would let the old versions and the next scan bring it back |
 
-**诚实的边界**：只看每段的最后 24000 字；kimi 没有交接点，dsh 的轮次概要被截短；一个会话跨几个仓库时归到最后的 cwd；
-交接点写的是**会话记录里的说法**，工具结果以修改历史为准；不回填上线之前的历史；机器重启后要等下一次会话事件计时器才重新起；
-复制的会话文件只挡完全相同的一段重放；交接意图是词面启发式，每个会话每一路最多尝试一次。
-验收：`scripts/acceptance-handoff.mjs`。
+**Honest limits**: files changed by shell commands are not recorded (`sed -i`, `Set-Content`…); patches inside a codex `exec` are found statically
+and marked "possible call, execution unknown", and ones that are not a single string literal (4 of 80 in this machine's history) only get a location; once the original transcript is deleted, only the index remains;
+what is recorded is **what the transcript says** (a tool reporting success does not mean the file is still that way, and the context is "the nearest one before the call", which does not prove causation).
+Acceptance: `scripts/acceptance-history.mjs` (zstd frames, redaction), `scripts/acceptance-chain.mjs` (synthetic sessions from four agents; incremental, replay, rewrite, upgrade, versions, covering, budget, clearing, self-check).
 
-## 网页界面（`memo ui`）
+## Repo handoffs (`memo handoff` / `memo recall --facts`)
+
+Answers "where was this repo left off, what is left, what comes next", for an agent starting cold or for yourself in a new session. Design: [docs/design-session-facts.md](docs/design-session-facts.md) (in Chinese).
+
+```bash
+memo handoff --scan     # run by the auto worker every round: writes handoffs for sessions that have stopped (idle for 2 hours)
+memo handoff --now      # don't wait two hours, do it now (before signing off, before switching machines)
+memo handoff --due      # the earliest time any session will have been idle for 2 hours (the same algorithm the due timer uses)
+memo recall --facts     # the latest handoffs for the repo containing the current directory; --repo / --by / --since / --limit / --distinct-session
+```
+
+| | How | Why |
+|---|---|---|
+| When one is written | The session has been idle for 2 hours and there is enough new text since the last handoff (dsh's summaries are truncated, so its threshold is lower); touching files is not required | Discussion, design and read-only review are progress too |
+| Who scans | The auto worker scans every round; if some sessions have not been idle long enough yet, it starts a **due timer** (`bin/handoff-timer.mjs`, at most one at a time) that sleeps until the earliest due time and then runs auto once | At the last Stop the session has only just stopped; without a timer nothing would trigger two hours later, and that stretch would never get a handoff |
+| How it is written | A separate model call (not merged with experience extraction) that sees only the last 24000 characters of this stretch + the first request + the files touched; it outputs done / unfinished / next + verbatim excerpts | There was no way to prove a merged call would not drag down experience extraction; a handoff is about the state at the end |
+| Files touched | Looked up in the edit-history index (same session, this stretch's time range: from before the last read started to the end of this stretch); tool results keep success / failure / unknown / found statically, and mixed results are listed as they are | The model does not get to invent a file list; edits written during the model call are left for the next stretch |
+| Review | A model from a different vendor reviews each one, handoffs ahead of experience candidates: every item listed as done needs a source quote, and failures or mere plans do not count as done; a reviewer that returns something other than a verdict also counts as a failure towards its circuit breaker; redaction happens at the moment it goes into `facts/` | Redacting only the excerpts and not the body would make the two disagree, and a real model rejected entries because of it; a reviewer returning `{}` used to never trip its breaker |
+| Injection | Attached only when the prompt shows a handoff intent such as "continue / last time / where were we / progress / next step" (the single word 「继续」, "continue", counts), once per session, with a marker separate from experience recall; handoffs are looked up first, and experience recall gets the remaining time (8 seconds for the whole hook by default) | Unrelated progress stuffed into context only misleads; the host kills the hook at 10 seconds |
+| forget | Tombstones are honoured in both `log/` and `facts/`; if the tombstone directory cannot be read, the query fails instead of assuming there are none | Otherwise a withdrawn handoff would reappear after an index rebuild |
+
+**Honest limits**: only the last 24000 characters of each stretch are read; kimi has no handoffs, and dsh's per-turn summaries are truncated; a session spanning several repos is filed under its last cwd;
+a handoff records **what the transcript says**, and for tool results the edit history is authoritative; history from before this feature shipped is not back-filled; after a reboot the timer restarts only on the next session event;
+copied transcript files are only protected against replaying an identical stretch; handoff intent is a lexical heuristic, and each session gets at most one attempt per path.
+Acceptance: `scripts/acceptance-handoff.mjs`.
+
+## Web UI (`memo ui`)
 
 ![memo ui](docs/ui-desktop.png)
 
 ```bash
-memo ui                 # 在 127.0.0.1:7777 起一个本机服务，并用默认浏览器打开
+memo ui                 # starts a local server on 127.0.0.1:7777 and opens it in your default browser
 memo ui --port 8800 --no-open
 ```
 
-左边是 **记忆 / 交接点 / 待审 / 在线 / 修改历史** 五页。能看也能改：新建、编辑、忘记记忆（都能撤销），人工通过 / 驳回待审候选，按文件查修改历史。
-它是命令行的另一张脸，不是另一套逻辑：读写都走和 CLI 同一份代码、同一个日志、同一把锁。设计见 [docs/design-ui.md](docs/design-ui.md)。
+Five pages on the left: **Memories / Handoffs / Pending / Online / Edit history**. You can view and change things: create, edit and forget memories (all undoable), approve / reject pending candidates by hand, and look up a file's edit history.
+The interface is in English by default; switch to Chinese at the bottom of the sidebar (the choice is remembered in this browser — only the language is stored, never the token).
+It is another face of the CLI, not a separate implementation: reads and writes go through the same code, the same log and the same lock as the CLI. Design: [docs/design-ui.md](docs/design-ui.md) (in Chinese).
 
-| | 怎么做 | 为什么 |
+| | How | Why |
 |---|---|---|
-| 只在本机 | 只监听 127.0.0.1；每次启动生成一个一次性令牌，放在地址的 `#` 后面，接口都要带它 | 浏览器里任何网页都能往 127.0.0.1 发请求，光靠「只在本机」挡不住 |
-| 防跨站 | 检查 Host 头（防 DNS 重绑定）；写操作只收 POST + `application/json`，Origin 不对就拒；不发 CORS 头 | 普通网页的表单和 no-cors 请求触发不了写操作 |
-| 防注入 | 记忆内容一律当纯文本放进页面；严格的内容安全策略（CSP），不允许内联脚本和外部资源 | 记忆来自会话记录，里面可能有别人网页里的 HTML 和提示注入 |
-| 改 = 追加 | 编辑是先写一条新记录、再忘记旧的；撤销忘记是按原内容再写一条新的 | 日志只追加不改写；遗忘对同一个 id 是永久的 |
-| 修改历史 | 只显示脱敏后的改动，没有原文开关；不读数据目录以外的文件 | 改动内容在原会话记录里，可能有密钥 |
+| This machine only | Listens on 127.0.0.1 only; every start generates a one-time token placed after the `#` in the URL, and every API call must carry it | Any web page in your browser can send requests to 127.0.0.1, so "local only" alone does not stop anything |
+| Cross-site protection | Checks the Host header (against DNS rebinding); write operations accept only POST + `application/json` and reject a wrong Origin; no CORS headers are sent | Ordinary pages' forms and no-cors requests cannot trigger writes |
+| Injection protection | Memory content is always inserted as plain text; a strict Content Security Policy (CSP) allows no inline scripts and no external resources | Memories come from transcripts, which may contain HTML and prompt injection from other people's web pages |
+| Changing = appending | Editing writes a new record first, then forgets the old one; undoing a forget writes the original content again as a new record | The log is append-only; forgetting an id is permanent |
+| Edit history | Only the redacted change is shown, with no switch for the original; nothing outside the data directory is read | Changes live in the original transcripts and may contain secrets |
 
-刷新页面会丢掉令牌（只在内存里），要用终端里打印的地址重新打开 —— 这是故意的，不往浏览器存储里写令牌。
-验收：`scripts/acceptance-ui.mjs`（起真实服务、逐条打安全约束）。
+Reloading the page loses the token (it is kept in memory only); reopen it with the URL printed in the terminal — this is deliberate: the token is never written to browser storage.
+Acceptance: `scripts/acceptance-ui.mjs` (starts a real server and attacks each security constraint in turn).
 
-## 明确不做
+## Deliberately not doing
 
-云端服务器 · 账号密码 · 多租户/团队层 · 晋升审核 · 记忆正文的脱敏 · 邮件 ·
-云同步 · MCP · 常驻守护进程（交接点的到期计时器只在有会话等着到期时存在，做完就退出）。
+Cloud servers · accounts and passwords · multi-tenant / team layer · promotion review · redacting memory bodies · email ·
+cloud sync · MCP · a resident daemon (the handoff due timer exists only while some session is waiting to come due, and exits when done).
 
-想要了再说。**上一个项目就是这么长大然后被放弃的。**
+Maybe later, if needed. **That is exactly how the previous project grew until it was abandoned.**
