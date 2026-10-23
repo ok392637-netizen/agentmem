@@ -1,25 +1,40 @@
-// 令牌只留在本页内存；重开服务后旧页面不会误用过期地址。
+// 网页交互入口；index.html 加载，调用 i18n 纯函数和本机 /api 接口。
+// 令牌只留在本页内存；服务数据先进入页面状态，再由文本节点渲染为当前语言。
+import { en, t as translate, resolveLanguage, normalizeLanguage, LANGUAGE_KEY, relativeTime, formatDate, historyText } from './i18n.js';
+let language = 'en';
+try { language = resolveLanguage(localStorage); } catch { /* 坑：访问存储对象本身也可能被浏览器拒绝。 */ }
+/** 以文案键 key 和插值参数 params 取当前语言文本；返回纯字符串，语言取自本次模块加载的偏好。 */
+const t = (key, params) => translate(key, params, language);
+/** 生成记忆类型到当前语言名称的映射；返回用于筛选与表单的纯文本表。 */
+const typeNames = () => Object.fromEntries(['pitfall', 'solution', 'decision', 'progress', 'fact', 'preference'].map((type) => [type, t('type.' + type)]));
+/** 把页面标识 page 翻成当前语言导航名；返回页面标题及错误定位共用的文本。 */
+const pageName = (page) => t('nav.' + page);
 const launchToken = new URLSearchParams(location.hash.slice(1)).get('t');
 if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+/** 按固定元素编号 id 取页面节点；返回节点，集中入口便于看清动态区域。 */
 const byId = (id) => document.getElementById(id);
-const TYPE_NAMES = { pitfall: '踩坑', solution: '方案', decision: '决定', progress: '进展', fact: '事实', preference: '偏好' };
-const PAGE_NAMES = { memories: '记忆', handoffs: '交接点', pending: '待审', presence: '在线', history: '修改历史' };
 const state = { page: 'memories', q: '', type: '', agent: '', pageNum: 1, repo: '', historyPath: '', selectedId: '', mode: '', flash: null, cache: {}, busy: false, generation: 0 };
 let searchTimer;
 
+/** 创建标签为 tag 的元素，className 是语义样式，content 是不可信纯文本；返回节点，文字只走 textContent。 */
 function el(tag, className, content) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (content !== undefined && content !== null) node.textContent = String(content);
   return node;
 }
+/** 将非空子节点 children 依次放入宿主 parent；返回宿主，保留链式构造且不做字符串解析。 */
 function put(parent, ...children) { for (const child of children) if (child) parent.append(child); return parent; }
+/** 清空动态区域 node；返回同一节点，便于立即追加新视图。 */
 function clear(node) { node.replaceChildren(); return node; }
+/** 创建按钮：label 是纯文本，action 是点击处理，className 决定视觉类型；返回可键盘操作的按钮。 */
 function button(label, action, className = 'button') {
   const node = el('button', className, label);
   node.type = 'button'; node.addEventListener('click', action); return node;
 }
+/** 创建显示纯文本 text 的 span，className 是附加样式；返回节点。 */
 function span(text, className = '') { return el('span', className, text); }
+/** 创建带标签字段：label/value 是业务显示与初值，change 接收当前输入，opts 配置占位、必填和多行；返回标签与输入节点。 */
 function field(label, value, change, opts = {}) {
   const wrap = el('label', `field ${opts.className || ''}`);
   put(wrap, span(label));
@@ -32,6 +47,7 @@ function field(label, value, change, opts = {}) {
   input.addEventListener(opts.event || 'input', () => change(input.value));
   put(wrap, input); return { wrap, input };
 }
+/** 创建原生选择框：choices 是值与文本对，selected 是当前值，change 接收新值；返回带标签的容器。 */
 function select(label, choices, selected, change) {
   const wrap = el('label', 'field inline'); put(wrap, span(label));
   const input = el('select');
@@ -40,56 +56,76 @@ function select(label, choices, selected, change) {
   }
   input.addEventListener('change', () => change(input.value)); put(wrap, input); return wrap;
 }
+/** 将业务值 value 归一为空串或字符串；返回展示前的基础纯文本。 */
 function text(value) { return value == null ? '' : String(value); }
+/** 从路径 value 取最后一段作为项目名；返回不泄露完整路径的短文本。 */
 function pathTail(value) { return text(value).split(/[\\/]/).filter(Boolean).at(-1) || ''; }
-function relative(value) {
-  const ts = Date.parse(value);
-  if (!Number.isFinite(ts)) return text(value);
-  const minutes = Math.max(0, Math.floor((Date.now() - ts) / 60000));
-  if (minutes < 1) return '刚刚';
-  if (minutes < 60) return `${minutes} 分钟前`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)} 小时前`;
-  if (minutes < 10080) return `${Math.floor(minutes / 1440)} 天前`;
-  return new Date(ts).toLocaleDateString('zh-CN');
-}
+/** 将记录时间 value 按当前语言格式化；返回相对时间或本地日期。 */
+function relative(value) { return relativeTime(value, language); }
+/** 渲染 agent 名称与固定色点；agent 是记录作者，返回文字与颜色都不丢语义的节点。 */
 function agentNode(agent) {
-  const name = text(agent) || '未知';
+  const name = text(agent) || t('common.unknown');
   const box = el('span', 'agent');
   put(box, el('span', `agent-dot ${['claude', 'codex', 'dsh', 'kimi'].includes(name.toLowerCase()) ? name.toLowerCase() : 'other'}`), span(name));
   return box;
 }
+/** 把业务元信息 entries 构造成定义列表；每项含名称、值、是否等宽，返回详情区节点。 */
 function metadata(entries) {
   const dl = el('dl', 'metadata');
   for (const [key, value, mono] of entries) put(dl, el('dt', '', key), el('dd', mono ? 'mono' : '', value));
   return dl;
 }
+/** 创建加载骨架；无业务参数，返回带可访问加载标签的占位节点，避免转圈造成闪动。 */
 function skeleton() {
-  const box = el('div', 'list-panel skeleton');
+  const box = el('div', 'list-panel skeleton'); box.setAttribute('role', 'status'); box.setAttribute('aria-label', t('common.loading'));
   for (let i = 0; i < 9; i++) box.append(el('span'));
   return box;
 }
+/** 创建状态消息：title/body 为纯文本说明，retry 是可选重试处理，className 选择空或错样式；返回状态节点。 */
 function message(title, body, retry, className = 'empty-box') {
   const box = el('div', className); put(box, el('strong', '', title), el('p', '', body));
-  if (retry) box.append(button('重试', retry)); return box;
+  if (retry) box.append(button(t('common.retry'), retry)); return box;
 }
+/** 在 where 页面显示 error 的本地化原因，retry 负责恢复；无返回值，直接替换工作区。 */
 function showError(where, error, retry) {
-  clear(byId('workspace')).append(message(`${where}加载失败`, error.message || String(error), retry, 'error-box wide-panel'));
+  clear(byId('workspace')).append(message(t('error.load', { page: pageName(where) }), errorText(error), retry, 'error-box wide-panel'));
 }
-function setFlash(label, undo) {
-  state.flash = { label, undo }; const host = clear(byId('flash')); host.hidden = false;
-  put(host, span(label));
-  if (undo) host.append(button('撤销', async () => { await perform(undo.path, undo.body, undo.after); }, 'button'));
-  host.append(button('关闭提示', () => { state.flash = null; host.hidden = true; }, 'button'));
+/** 将 API 错误 error 转为当前语言文本；返回稳定 code 的翻译，未知 code 才回退兼容原文。 */
+function errorText(error) {
+  if (error.code && Object.hasOwn(en, 'error.' + error.code)) {
+    const params = { ...error.params };
+    if (params.field) params.name = t('field.' + params.field);
+    return t('error.' + error.code, params);
+  }
+  if (error.key) return t(error.key);
+  return error.serverMessage || error.message || String(error);
 }
+/** 记录提示文案键 key、插值 params 和可选撤销动作 undo；无返回值，状态可随语言重新翻译。 */
+function setFlash(key, undo, params = {}) {
+  state.flash = { key, params, undo }; renderFlash();
+}
+/** 按当前语言重绘 flash 状态；无参数和返回值，撤销与关闭按钮使用真实 button。 */
+function renderFlash() {
+  const host = clear(byId('flash')); host.hidden = !state.flash;
+  if (!state.flash) return;
+  const { key, params, undo } = state.flash;
+  put(host, span(t(key, params.error ? { message: errorText(params.error) } : params)));
+  if (undo) host.append(button(t('common.undo'), async () => { await perform(undo.path, undo.body, undo.after); }, 'button'));
+  host.append(button(t('common.dismiss'), () => { state.flash = null; host.hidden = true; }, 'button'));
+}
+/** 请求同源接口 path；body 存在表示写操作，返回 JSON 数据，并把网络和服务错误统一成可翻译对象。 */
 async function api(path, body) {
-  if (!launchToken) throw new Error('缺少本次启动的令牌，请重新运行 memo ui 并打开新地址。');
+  if (!launchToken) throw Object.assign(new Error(), { key: 'auth.requestMissing' });
   const headers = { 'X-Agentmem-Token': launchToken };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  let response;
+  try { response = await fetch(path, { method: body === undefined ? 'GET' : 'POST', headers, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }); }
+  catch { throw Object.assign(new Error(), { key: 'error.network' }); }
   const data = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(t('error.http', { status: response.status })), { code: data.code, params: data.params, serverMessage: data.error });
   return data;
 }
+/** 执行写请求 path/body，after 在成功后更新本地选择；返回 Promise，统一刷新并按当前页重绘。 */
 async function perform(path, body, after) {
   if (state.busy) return;
   state.busy = true;
@@ -99,9 +135,10 @@ async function perform(path, body, after) {
     if (after) after(result);
     const render = { memories: renderMemories, handoffs: renderHandoffs, pending: renderPending, presence: renderPresence, history: renderHistory }[state.page];
     if (state.cache[state.page]) render(state.cache[state.page]);
-  } catch (error) { setFlash(`操作失败：${error.message}`, null); }
+  } catch (error) { setFlash('error.operation', null, { error }); }
   finally { state.busy = false; }
 }
+/** 切换到页面 page；无返回值，更新导航当前态并清除只属于旧页的选择。 */
 function changePage(page) {
   clearTimeout(searchTimer);
   state.page = page; state.selectedId = ''; state.mode = '';
@@ -110,23 +147,25 @@ function changePage(page) {
   }
   refresh();
 }
+/** 重绘页面标题、副标题与主操作；无参数和返回值，文案均来自当前词典。 */
 function renderChrome() {
-  byId('page-title').textContent = PAGE_NAMES[state.page];
+  byId('page-title').textContent = pageName(state.page);
   const host = clear(byId('toolbar-actions'));
-  const subtitles = { memories: '检索、整理本机记忆', handoffs: '会话记录中的仓库进度', pending: '审核自动提取的候选', presence: '最近活跃的 agent', history: '查看文件与目录的改动' };
-  byId('page-subtitle').textContent = subtitles[state.page];
-  if (state.page === 'memories') host.append(button('新建记忆', () => { state.selectedId = ''; state.mode = 'add'; renderMemories(state.cache.memories || { items: [] }); }, 'button-primary'));
+  byId('page-subtitle').textContent = t('subtitle.' + state.page);
+  if (state.page === 'memories') host.append(button(t('memory.add'), () => { state.selectedId = ''; state.mode = 'add'; renderMemories(state.cache.memories || { items: [] }); }, 'button-primary'));
 }
+/** 读取当前页和筛选条件对应数据；返回 Promise，成功渲染，失败保留可重试状态。 */
 async function refresh() {
   const generation = ++state.generation;
+  state.loading = true; state.loadError = null;
   renderChrome();
   // 搜索等待模型时仍保留输入框；响应回来后也恢复光标，才能连续用键盘输入。
   if (state.page !== 'memories' || !byId('memory-query')) clear(byId('controls'));
   clear(byId('workspace')).append(skeleton());
   if (!launchToken) {
     byId('auth-warning').hidden = false;
-    byId('auth-warning').textContent = '此页面缺少启动令牌。请重新运行 memo ui，并打开命令输出的新地址。';
-    clear(byId('workspace')); return;
+    byId('auth-warning').textContent = t('auth.missing');
+    state.loading = false; clear(byId('workspace')); return;
   }
   byId('auth-warning').hidden = true;
   const page = state.page;
@@ -135,18 +174,19 @@ async function refresh() {
   if (page === 'memories') { if (state.q) params.set('q', state.q); if (state.type) params.set('type', state.type); if (state.agent) params.set('agent', state.agent); params.set('page', String(state.pageNum)); }
   if (page === 'handoffs' && state.repo) params.set('repo', state.repo);
   if (page === 'history' && state.historyPath) params.set('path', state.historyPath);
-  if (page === 'history' && !state.historyPath) { state.cache.history = { items: [] }; renderHistory(state.cache.history); return; }
+  if (page === 'history' && !state.historyPath) { state.loading = false; state.cache.history = { items: [] }; renderHistory(state.cache.history); return; }
   if (params.size) path += `?${params}`;
   try {
     const data = await api(path);
     if (generation !== state.generation) return;
-    state.cache[page] = data;
+    state.loading = false; state.cache[page] = data;
     clear(byId('workspace'));
     ({ memories: renderMemories, handoffs: renderHandoffs, pending: renderPending, presence: renderPresence, history: renderHistory })[page](data);
     if (page !== 'presence') updatePresence();
     if (page !== 'pending') updatePendingCount();
-  } catch (error) { if (generation === state.generation) showError(PAGE_NAMES[page], error, refresh); }
+  } catch (error) { if (generation === state.generation) { state.loading = false; state.loadError = error; showError(page, error, refresh); } }
 }
+/** 辅助刷新在线人数和撞车条；返回 Promise，失败不覆盖当前页。 */
 async function updatePresence() {
   try {
     const data = await api('/api/presence'); state.cache.presence = data;
@@ -154,52 +194,63 @@ async function updatePresence() {
     renderCollision(data);
   } catch { /* 辅助提示失败不覆盖当前页，在线页仍有独立重试。 */ }
 }
+/** 辅助刷新待审数量；返回 Promise，仅供导航徽标使用。 */
 async function updatePendingCount() {
   try { const data = await api('/api/pending'); byId('pending-count').textContent = String((data.items || []).length); }
   catch { /* 导航数字不是当前页的读取结果。 */ }
 }
+/** 根据在线数据 data 显示撞车提醒；无返回值，仓库只显示末段且 agent 组合用当前语言连接。 */
 function renderCollision(data) {
   const host = clear(byId('collision'));
   const collisions = data.collisions || [];
   host.hidden = !collisions.length || state.page !== 'memories';
   if (host.hidden) return;
-  const summary = collisions.map((c) => `${(c.agents || []).join(' 和 ')} 正在同一仓库 ${pathTail(c.cwd)} 改代码`).join('；');
-  put(host, span(`${summary}，可能改到同一批文件。`), button('去看谁在线', () => changePage('presence')));
+  const summary = collisions.map((c) => t('collision.agents', { agents: (c.agents || []).join(t('collision.join')), repo: pathTail(c.cwd) })).join(t('collision.separator'));
+  put(host, span(t('collision.warning', { summary })), button(t('collision.view'), () => changePage('presence')));
 }
+/** 从列表 items 中按 state 选择当前项；返回选中记录，没有选择时回退首项。 */
 function selected(items) { return items.find((item) => text(item.id) === state.selectedId) || items[0] || null; }
+/** 构造列表按钮：item 是记录，active 表示选中，onClick 处理选择；返回整行文本节点。 */
 function memoryRow(item, active, onClick) {
   const row = button('', onClick, 'list-row'); row.setAttribute('aria-current', active ? 'true' : 'false');
   const main = el('span', 'row-main');
   const meta = el('span', 'row-meta');
   put(meta, agentNode(item.agent), span(pathTail(item.cwd || item.repo)), span(relative(item.ts), 'mono'));
-  put(main, span(item.title || item.text?.slice(0, 60) || '无标题', 'row-title'), meta);
-  put(row, span(TYPE_NAMES[item.type] || (item.type === 'handoff' ? '交接点' : item.type) || '记忆', 'badge'), main);
+  put(main, span(item.title || item.text?.slice(0, 60) || t('common.untitled'), 'row-title'), meta);
+  put(row, span(Object.hasOwn(en, 'type.' + item.type) ? t('type.' + item.type) : item.type || t('nav.memories'), 'badge'), main);
   return row;
 }
+/** 渲染搜索、agent 与类型筛选：data 提供选项和计数；无返回值，加载中切语言也可重绘。 */
+function renderMemoryControls(data) {
+  const items = data.items || [];
+  const controls = clear(byId('controls'));
+  const search = field(t('memory.search'), state.q, (value) => {
+    state.q = value; state.pageNum = 1;
+    clearTimeout(searchTimer); searchTimer = setTimeout(refresh, 300);
+  }, { className: 'search', placeholder: t('memory.searchHint') });
+  search.input.id = 'memory-query';
+  const agentChoices = [['', t('memory.allAgents')], ...(data.agents || []).map((a) => [text(a), text(a)])];
+  put(controls, search.wrap, select(t('memory.agent'), agentChoices, state.agent, (value) => { state.agent = value; state.pageNum = 1; refresh(); }));
+  const chips = el('div', 'chips');
+  for (const [value, label] of [['', t('memory.all')], ...Object.entries(typeNames())]) {
+    const count = value ? (data.counts?.[value] ?? 0) : (data.total ?? items.length);
+    const chip = button(`${label} ${count}`, () => { state.type = value; state.pageNum = 1; refresh(); }, 'chip');
+    chip.setAttribute('aria-pressed', state.type === value ? 'true' : 'false'); chips.append(chip);
+  }
+  controls.append(chips);
+}
+/** 渲染记忆列表与详情：data 是本页 API 结果；无返回值，保留搜索焦点和选中项。 */
 function renderMemories(data) {
   const items = data.items || [];
   if (Number.isSafeInteger(data.page) && data.page > 0) state.pageNum = data.page;
   const focused = document.activeElement === byId('memory-query');
   const cursor = focused ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   byId('memory-count').textContent = String(data.total ?? items.length);
-  byId('page-subtitle').textContent = `显示 ${items.length} 条，共 ${data.total ?? items.length} 条`;
-  const controls = clear(byId('controls'));
-  const search = field('搜索记忆', state.q, (value) => {
-    state.q = value; state.pageNum = 1;
-    clearTimeout(searchTimer); searchTimer = setTimeout(refresh, 300);
-  }, { className: 'search', placeholder: '按标题、正文或标签搜索' });
-  search.input.id = 'memory-query';
-  const agentChoices = [['', '全部 agent'], ...(data.agents || []).map((a) => [text(a), text(a)])];
-  put(controls, search.wrap, select('Agent', agentChoices, state.agent, (value) => { state.agent = value; state.pageNum = 1; refresh(); }));
-  const chips = el('div', 'chips');
-  for (const [value, label] of [['', '全部'], ...Object.entries(TYPE_NAMES)]) {
-    const count = value ? (data.counts?.[value] ?? 0) : (data.total ?? items.length);
-    const chip = button(`${label} ${count}`, () => { state.type = value; state.pageNum = 1; refresh(); }, 'chip');
-    chip.setAttribute('aria-pressed', state.type === value ? 'true' : 'false'); chips.append(chip);
-  }
-  controls.append(chips);
-  const list = el('section', 'list-panel'); list.setAttribute('aria-label', '记忆列表');
-  if (!items.length) list.append(message('没有符合条件的记忆', state.q || state.type || state.agent ? '换个说法搜索，或清除筛选。' : '用“新建记忆”开始，也可以通过 memo add 写入。', () => { state.q = ''; state.type = ''; state.agent = ''; state.pageNum = 1; refresh(); }));
+  byId('page-subtitle').textContent = t('memory.count', { count: items.length, total: data.total ?? items.length });
+  renderMemoryControls(data);
+  const search = { input: byId('memory-query') };
+  const list = el('section', 'list-panel'); list.setAttribute('aria-label', t('memory.list'));
+  if (!items.length) list.append(message(t('memory.empty'), state.q || state.type || state.agent ? t('memory.emptyFilter') : t('memory.emptyStart'), () => { state.q = ''; state.type = ''; state.agent = ''; state.pageNum = 1; refresh(); }));
   else {
     const chosen = selected(items);
     if (!state.selectedId || !items.some((item) => text(item.id) === state.selectedId)) state.selectedId = text(chosen.id);
@@ -207,44 +258,46 @@ function renderMemories(data) {
   }
   if (!state.q && (data.total || 0) > (data.pageSize || 50)) {
     const pager = el('div', 'pager');
-    const prev = button('上一页', () => { state.pageNum--; refresh(); }); prev.disabled = state.pageNum <= 1;
-    const next = button('下一页', () => { state.pageNum++; refresh(); }); next.disabled = state.pageNum * (data.pageSize || 50) >= data.total;
-    put(pager, prev, span(`第 ${state.pageNum} 页`), next); list.append(pager);
+    const prev = button(t('memory.previous'), () => { state.pageNum--; refresh(); }); prev.disabled = state.pageNum <= 1;
+    const next = button(t('memory.next'), () => { state.pageNum++; refresh(); }); next.disabled = state.pageNum * (data.pageSize || 50) >= data.total;
+    put(pager, prev, span(t('memory.page', { page: state.pageNum })), next); list.append(pager);
   }
-  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', '记忆详情');
+  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', t('memory.detail'));
   if (state.mode === 'add') renderMemoryForm(detail, null);
   else if (items.length) renderMemoryDetail(detail, selected(items));
-  else detail.append(message('尚未选择记忆', '从左侧选择一条记忆，在这里查看全文与操作。'));
+  else detail.append(message(t('memory.noneSelected'), t('memory.selectHint')));
   put(clear(byId('workspace')), list, detail);
   if (focused) { search.input.focus(); search.input.setSelectionRange(...cursor); }
 }
+/** 在 host 中显示或编辑同类记录 item；无返回值，来源、审核与操作均按当前词典。 */
 function renderMemoryDetail(host, item) {
-  put(host, el('h2', '', item.title || '无标题'));
+  put(host, el('h2', '', item.title || t('common.untitled')));
   const meta = el('div', 'detail-meta');
-  put(meta, span(TYPE_NAMES[item.type] || item.type, 'badge'), agentNode(item.agent), span(pathTail(item.cwd || item.repo)), span(relative(item.ts), 'mono'));
+  put(meta, span(Object.hasOwn(en, 'type.' + item.type) ? t('type.' + item.type) : item.type, 'badge'), agentNode(item.agent), span(pathTail(item.cwd || item.repo)), span(relative(item.ts), 'mono'));
   put(host, meta);
   if (state.mode === 'edit') { renderMemoryForm(host, item); return; }
   if (state.mode === 'forget') { renderForgetForm(host, item); return; }
-  put(host, el('p', 'detail-body', item.text || '（无正文）'));
+  put(host, el('p', 'detail-body', item.text || t('common.noBody')));
   const tags = el('div', 'tags'); for (const tag of item.tags || []) tags.append(span(tag, 'tag')); host.append(tags);
   const auto = (item.tags || []).includes('auto');
   const reviewer = item.reviewedBy || (item.tags || []).find((tag) => tag.startsWith('ok:'))?.slice(3);
-  put(host, metadata([['来源', auto ? `自动记忆：从 ${item.agent} 的会话里抽取` : `手动记录：${item.agent} 写入`], ['审核', reviewer || (auto ? '未标记' : '不需要（手动记录）')], ['编号', item.id, true]]));
+  put(host, metadata([[t('common.source'), auto ? t('memory.autoSource', { agent: item.agent }) : t('memory.manualSource', { agent: item.agent })], [t('common.review'), reviewer || (auto ? t('memory.unmarked') : t('memory.reviewUnneeded'))], [t('common.id'), item.id, true]]));
   const actions = el('div', 'button-row');
-  put(actions, button('复制编号', () => navigator.clipboard.writeText(text(item.id)).then(() => setFlash('编号已复制', null)).catch(() => setFlash('复制失败，请手动选择编号。', null))), button('编辑', () => { state.mode = 'edit'; renderMemories(state.cache.memories); }), button('忘记', () => { state.mode = 'forget'; renderMemories(state.cache.memories); }, 'button subtle-danger'));
+  put(actions, button(t('memory.copyId'), () => navigator.clipboard.writeText(text(item.id)).then(() => setFlash('memory.copied', null)).catch(() => setFlash('memory.copyFailed', null))), button(t('memory.edit'), () => { state.mode = 'edit'; renderMemories(state.cache.memories); }), button(t('memory.forget'), () => { state.mode = 'forget'; renderMemories(state.cache.memories); }, 'button subtle-danger'));
   host.append(actions);
 }
+/** 在 host 中构造新增或编辑表单；item 为空表示新增，无返回值，提交后刷新服务端状态。 */
 function renderMemoryForm(host, item) {
   const form = el('form', 'form');
-  const title = field('标题', item?.title || '', () => {}, { required: true, maxLength: 500 });
-  const body = field('正文', item?.text || '', () => {}, { multiline: true });
-  const tags = field('标签（用逗号分隔）', (item?.tags || []).join(', '), () => {});
-  const choices = Object.entries(TYPE_NAMES).map(([value, label]) => [value, label]);
-  if (item?.type && !TYPE_NAMES[item.type]) choices.push([item.type, item.type]);
-  const type = select('类型', choices, item?.type || 'fact', () => {});
-  put(form, title.wrap, body.wrap, tags.wrap, type, el('p', 'form-note', item ? '保存会追加新记录，并忘记旧记录；撤销也会追加新记录。' : '新记忆会追加到日志。'));
+  const title = field(t('form.title'), item?.title || '', () => {}, { required: true, maxLength: 500 });
+  const body = field(t('form.body'), item?.text || '', () => {}, { multiline: true });
+  const tags = field(t('form.tags'), (item?.tags || []).join(', '), () => {});
+  const choices = Object.entries(typeNames()).map(([value, label]) => [value, label]);
+  if (item?.type && !typeNames()[item.type]) choices.push([item.type, Object.hasOwn(en, 'type.' + item.type) ? t('type.' + item.type) : item.type]);
+  const type = select(t('form.type'), choices, item?.type || 'fact', () => {});
+  put(form, title.wrap, body.wrap, tags.wrap, type, el('p', 'form-note', item ? t('form.editNote') : t('form.addNote')));
   const actions = el('div', 'button-row');
-  put(actions, button(item ? '保存修改' : '新建记忆', () => form.requestSubmit(), 'button-primary'), button('取消', () => { state.mode = ''; renderMemories(state.cache.memories); }));
+  put(actions, button(item ? t('form.save') : t('memory.add'), () => form.requestSubmit(), 'button-primary'), button(t('common.cancel'), () => { state.mode = ''; renderMemories(state.cache.memories); }));
   form.append(actions);
   form.addEventListener('submit', (event) => {
     event.preventDefault();
@@ -252,128 +305,167 @@ function renderMemoryForm(host, item) {
     const oldId = item?.id;
     perform(item ? '/api/edit' : '/api/add', item ? { id: oldId, ...fields } : fields, (result) => {
       state.mode = ''; state.selectedId = text(result.record?.id); renderMemories(state.cache.memories);
-      if (item) setFlash(`已保存修改：${fields.title}`, { path: '/api/undo-edit', body: { id: result.record?.id, previousId: result.previousId || oldId }, after: (undo) => { state.selectedId = text(undo.record?.id); setFlash('已撤销编辑，旧内容以新编号恢复。', null); } });
-      else setFlash(`已新建记忆：${fields.title}`, { path: '/api/forget', body: { id: result.record?.id, reason: '撤销新建' }, after: () => setFlash('已撤销新建记忆。', null) });
+      if (item) setFlash('flash.saved', { path: '/api/undo-edit', body: { id: result.record?.id, previousId: result.previousId || oldId }, after: (undo) => { state.selectedId = text(undo.record?.id); setFlash('flash.editUndone', null); } }, { title: fields.title });
+      else setFlash('flash.added', { path: '/api/forget', body: { id: result.record?.id, reason: t('reason.undoAdd') }, after: () => setFlash('flash.addUndone', null) }, { title: fields.title });
     });
   });
   host.append(form);
 }
+/** 在 host 中展开忘记确认；item 是目标记录，无返回值，原因会作为追加日志的一部分。 */
 function renderForgetForm(host, item) {
   const box = el('div', 'danger-box');
-  put(box, el('strong', '', `忘记这条${state.page === 'handoffs' ? '交接点' : '记忆'}？`), el('p', '', '之后将检索不到它。撤销会按原内容追加一条新记录，编号也会改变。'));
-  const reason = field('原因（可选，会记进日志）', '', () => {}); box.append(reason.wrap);
+  put(box, el('strong', '', t(state.page === 'handoffs' ? 'forget.handoff' : 'forget.memory')), el('p', '', t('forget.note')));
+  const reason = field(t('forget.reason'), '', () => {}); box.append(reason.wrap);
   const actions = el('div', 'button-row');
-  put(actions, button('确认忘记', () => perform('/api/forget', { id: item.id, reason: reason.input.value }, () => {
+  put(actions, button(t('forget.confirm'), () => perform('/api/forget', { id: item.id, reason: reason.input.value }, () => {
     state.mode = ''; state.selectedId = '';
-    setFlash('已忘记。', { path: '/api/restore', body: { id: item.id }, after: (result) => { state.selectedId = text(result.record?.id); setFlash('已按原内容恢复为新编号。', null); } });
-  }), 'button-danger'), button('取消', () => { state.mode = ''; (state.page === 'handoffs' ? renderHandoffs : renderMemories)(state.cache[state.page]); }));
+    setFlash('flash.forgotten', { path: '/api/restore', body: { id: item.id }, after: (result) => { state.selectedId = text(result.record?.id); setFlash('flash.restored', null); } });
+  }), 'button-danger'), button(t('common.cancel'), () => { state.mode = ''; (state.page === 'handoffs' ? renderHandoffs : renderMemories)(state.cache[state.page]); }));
   box.append(actions); host.append(box);
 }
-function handoffText(item) { return [item.done && `已做：${item.done}`, (item.pending || item.open) && `没做完：${item.pending || item.open}`, item.next && `下一步：${item.next}`].filter(Boolean).join('\n\n') || item.text || '（无正文）'; }
+/** 将交接记录 item 的已做、未完成和下一步组合成正文；返回保留原始业务内容的纯文本。 */
+function handoffText(item) { return [item.done && t('handoff.done', { text: item.done }), (item.pending || item.open) && t('handoff.pending', { text: item.pending || item.open }), item.next && t('handoff.next', { text: item.next })].filter(Boolean).join('\n\n') || item.text || t('common.noBody'); }
+/** 将文件操作 file 转为显示文本；返回路径与操作摘要，不生成链接。 */
 function fileText(file) {
   if (typeof file === 'string') return file;
   return [file?.path, ...(file?.ops || [])].filter(Boolean).join(' · ');
 }
+/** 渲染仓库选择、交接列表和详情：data 是交接 API 结果；无返回值。 */
 function renderHandoffs(data) {
   const controls = clear(byId('controls'));
   const repos = data.repos || [];
   if (!state.repo && data.repo) state.repo = data.repo;
-  controls.append(select('仓库', [['', '最近有交接点的仓库'], ...repos.map((repo) => [text(repo), text(repo)])], state.repo, (value) => { state.repo = value; state.selectedId = ''; refresh(); }));
-  const items = data.items || []; const list = el('section', 'list-panel'); list.setAttribute('aria-label', '交接点列表');
-  if (!items.length) list.append(message('这个仓库没有交接点', '采集启用后产生的会话交接信息会显示在这里；可以换一个仓库查看。'));
+  controls.append(select(t('common.repo'), [['', t('handoff.recent')], ...repos.map((repo) => [text(repo), text(repo)])], state.repo, (value) => { state.repo = value; state.selectedId = ''; refresh(); }));
+  const items = data.items || []; const list = el('section', 'list-panel'); list.setAttribute('aria-label', t('handoff.list'));
+  if (!items.length) list.append(message(t('handoff.empty'), t('handoff.emptyHint')));
   else { const current = selected(items); if (!items.some((item) => text(item.id) === state.selectedId)) state.selectedId = text(current.id);
-    for (const item of items) list.append(memoryRow({ ...item, type: 'handoff', title: item.title || `交接：${text(item.done).slice(0, 40)}` }, text(item.id) === state.selectedId, () => { state.selectedId = text(item.id); state.mode = ''; renderHandoffs(data); })); }
-  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', '交接点详情');
+    for (const item of items) list.append(memoryRow({ ...item, type: 'handoff', title: item.title || t('handoff.rowTitle', { text: text(item.done).slice(0, 40) }) }, text(item.id) === state.selectedId, () => { state.selectedId = text(item.id); state.mode = ''; renderHandoffs(data); })); }
+  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', t('handoff.detail'));
   const item = selected(items);
-  if (!item) detail.append(message('尚未选择交接点', '从左侧选择一条交接点。'));
+  if (!item) detail.append(message(t('handoff.noneSelected'), t('handoff.selectHint')));
   else {
-    put(detail, el('h2', '', item.title || '仓库交接点'), el('p', 'muted', '会话记录称（不等于真实发生的事）：'), el('p', 'detail-body', handoffText(item)));
-    if (item.files?.length) put(detail, el('h3', '', '动过的文件'), el('p', 'detail-body mono', item.files.map(fileText).join('\n')));
-    detail.append(metadata([['仓库', item.repo || item.cwd, true], ['时间', relative(item.ts)], ['编号', item.id, true]]));
+    put(detail, el('h2', '', item.title || t('handoff.title')), el('p', 'muted', t('handoff.claim')), el('p', 'detail-body', handoffText(item)));
+    if (item.files?.length) put(detail, el('h3', '', t('handoff.files')), el('p', 'detail-body mono', item.files.map(fileText).join('\n')));
+    detail.append(metadata([[t('common.repo'), item.repo || item.cwd, true], [t('common.time'), relative(item.ts)], [t('common.id'), item.id, true]]));
     if (state.mode === 'forget') renderForgetForm(detail, item);
-    else detail.append(button('忘记交接点', () => { state.mode = 'forget'; renderHandoffs(data); }, 'button subtle-danger'));
+    else detail.append(button(t('handoff.forget'), () => { state.mode = 'forget'; renderHandoffs(data); }, 'button subtle-danger'));
   }
   put(clear(byId('workspace')), list, detail);
   const coverage = data.coverage || {};
-  const note = el('p', 'coverage', coverage.text || (coverage.since ? `采集从 ${coverage.since} 启用；此前会话可能没有交接点。` : '交接点采集启用前的会话不会补录。'));
+  const note = el('p', 'coverage', t(coverage.since ? 'handoff.coverageSince' : 'handoff.coverageNever', { since: formatDate(coverage.since, language, true), waiting: coverage.waiting || 0 }));
   detail.append(note);
 }
-function pendingBody(item) { return item.text || [item.title, item.done && `已做：${item.done}`, (item.pending || item.open) && `没做完：${item.pending || item.open}`, item.next && `下一步：${item.next}`].filter(Boolean).join('\n'); }
+/** 组合待审候选 item 的正文；返回纯文本，优先使用候选原文以免改写模型结论。 */
+function pendingBody(item) { return item.text || [item.title, item.done && t('handoff.done', { text: item.done }), (item.pending || item.open) && t('handoff.pending', { text: item.pending || item.open }), item.next && t('handoff.next', { text: item.next })].filter(Boolean).join('\n'); }
+/** 渲染经验和交接点两组候选及审核操作：data 是待审 API 结果；无返回值。 */
 function renderPending(data) {
   const items = data.items || []; byId('pending-count').textContent = String(items.length);
-  const list = el('section', 'list-panel'); list.setAttribute('aria-label', '待审候选列表');
-  if (!items.length) list.append(message('目前没有待审候选', '自动提取新的经验或交接点后，会在这里等待人工判断。'));
+  const list = el('section', 'list-panel'); list.setAttribute('aria-label', t('pending.list'));
+  if (!items.length) list.append(message(t('pending.empty'), t('pending.emptyHint')));
   else {
     const current = selected(items); if (!items.some((item) => text(item.id) === state.selectedId)) state.selectedId = text(current.id);
-    for (const [kind, label] of [['experience', '经验'], ['handoff', '交接点']]) {
+    for (const [kind, label] of [['experience', t('pending.experience')], ['handoff', t('nav.handoffs')]]) {
       const group = items.filter((item) => item.kind === kind);
       if (!group.length) continue; list.append(el('div', 'group-heading', `${label} · ${group.length}`));
       for (const item of group) list.append(memoryRow({ ...item, type: kind === 'handoff' ? 'handoff' : item.type || 'fact', title: item.title || pendingBody(item).slice(0, 50) }, text(item.id) === state.selectedId, () => { state.selectedId = text(item.id); state.mode = ''; renderPending(data); }));
     }
   }
-  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', '候选详情');
+  const detail = el('aside', 'detail-panel'); detail.setAttribute('aria-label', t('pending.detail'));
   const item = selected(items);
-  if (!item) detail.append(message('尚未选择候选', '从左侧选择一条候选。'));
+  if (!item) detail.append(message(t('pending.noneSelected'), t('pending.selectHint')));
   else {
-    put(detail, el('h2', '', item.title || '待审候选'), el('p', 'detail-body', pendingBody(item)));
+    put(detail, el('h2', '', item.title || t('pending.title')), el('p', 'detail-body', pendingBody(item)));
     const quotes = Array.isArray(item.quotes) ? item.quotes.join('\n\n') : '';
-    if (quotes || item.excerpt) put(detail, el('h3', '', '引证摘段'), el('p', 'detail-body', quotes || item.excerpt));
-    detail.append(metadata([['来源', item.sourceFile || item.source || item.session || '', true], ['会话位置', Array.isArray(item.window) ? item.window.join('–') : item.window || item.position || '', true], ['编号', item.id, true]]));
+    if (quotes || item.excerpt) put(detail, el('h3', '', t('pending.quotes')), el('p', 'detail-body', quotes || item.excerpt));
+    detail.append(metadata([[t('common.source'), item.sourceFile || item.source || item.session || '', true], [t('pending.position'), Array.isArray(item.window) ? item.window.join('–') : item.window || item.position || '', true], [t('common.id'), item.id, true]]));
     const actions = el('div', 'button-row');
-    actions.append(button('通过', () => perform('/api/review', { id: item.id, decision: 'approve' }, (result) => {
+    actions.append(button(t('pending.approve'), () => perform('/api/review', { id: item.id, decision: 'approve' }, (result) => {
       const id = result.record?.id;
-      setFlash('已通过，候选已提交。', id ? { path: '/api/forget', body: { id, reason: '撤销待审通过' }, after: () => setFlash('已忘记通过后的记录。', null) } : null);
+      setFlash('flash.approved', id ? { path: '/api/forget', body: { id, reason: t('reason.undoApprove') }, after: () => setFlash('flash.approvalUndone', null) } : null);
     }), 'button-primary'));
-    actions.append(button('驳回', () => { state.mode = 'reject'; renderPending(data); }, 'button subtle-danger')); detail.append(actions);
+    actions.append(button(t('pending.reject'), () => { state.mode = 'reject'; renderPending(data); }, 'button subtle-danger')); detail.append(actions);
     if (state.mode === 'reject') {
-      const reason = field('驳回理由（必填）', '', () => {}, { required: true });
+      const reason = field(t('pending.reason'), '', () => {}, { required: true });
       const form = el('form', 'form');
-      put(form, reason.wrap, button('确认驳回', () => form.requestSubmit(), 'button-danger'), button('取消', () => { state.mode = ''; renderPending(data); }));
-      form.addEventListener('submit', (event) => { event.preventDefault(); if (reason.input.value.trim()) perform('/api/review', { id: item.id, decision: 'reject', reason: reason.input.value.trim() }, () => { state.mode = ''; setFlash('已驳回，候选已留档。', null); }); });
+      put(form, reason.wrap, button(t('pending.confirmReject'), () => form.requestSubmit(), 'button-danger'), button(t('common.cancel'), () => { state.mode = ''; renderPending(data); }));
+      form.addEventListener('submit', (event) => { event.preventDefault(); if (reason.input.value.trim()) perform('/api/review', { id: item.id, decision: 'reject', reason: reason.input.value.trim() }, () => { state.mode = ''; setFlash('flash.rejected', null); }); });
       detail.append(form);
     }
   }
   put(clear(byId('workspace')), list, detail);
 }
+/** 渲染在线 agent 与目录撞车：data 是在线 API 结果；无返回值，路径只当文字。 */
 function renderPresence(data) {
   byId('presence-count').textContent = String((data.items || []).length); byId('collision').hidden = true;
-  const panel = el('section', 'wide-panel'); panel.setAttribute('aria-label', '在线 agent');
-  if (!data.items?.length) panel.append(message('目前没有在线的 agent', 'agent 活跃后，会在这里显示工作目录、任务和最后活动时间。'));
+  const panel = el('section', 'wide-panel'); panel.setAttribute('aria-label', t('presence.label'));
+  if (!data.items?.length) panel.append(message(t('presence.empty'), t('presence.emptyHint')));
   else for (const item of data.items) {
     const entry = el('div', 'history-entry');
-    put(entry, agentNode(item.agent), metadata([['目录', item.cwd, true], ['任务', item.task || '未提供'], ['活动', relative(item.ts)]]));
+    put(entry, agentNode(item.agent), metadata([[t('presence.directory'), item.cwd, true], [t('presence.task'), item.task || t('presence.notProvided')], [t('presence.activity'), relative(item.ts)]]));
     panel.append(entry);
   }
   if (data.collisions?.length) {
     const box = el('div', 'collision');
-    box.append(el('strong', '', '工作目录撞车提醒'));
-    for (const c of data.collisions) box.append(el('p', '', `${(c.agents || []).join(' 和 ')}：${c.cwd}`));
+    box.append(el('strong', '', t('collision.title')));
+    for (const c of data.collisions) box.append(el('p', '', t('collision.entry', { agents: (c.agents || []).join(t('collision.join')), cwd: c.cwd })));
     panel.prepend(box);
   }
   clear(byId('workspace')).append(panel);
 }
+/** 渲染脱敏历史条目 data；无返回值，固定服务端标签按词典翻译且补丁正文保持原样。 */
 function renderHistory(data) {
   const controls = clear(byId('controls'));
-  const path = field('文件或目录路径', state.historyPath, (value) => { state.historyPath = value; }, { className: 'search', placeholder: '输入完整路径' });
+  const path = field(t('history.path'), state.historyPath, (value) => { state.historyPath = value; }, { className: 'search', placeholder: t('history.pathHint') });
   path.input.addEventListener('keydown', (event) => { if (event.key === 'Enter') refresh(); });
-  put(controls, path.wrap, button('查询', refresh, 'button-primary'));
-  const panel = el('section', 'list-panel'); panel.setAttribute('aria-label', '修改历史结果');
-  if (!data.items?.length) panel.append(message('没有匹配的修改历史', state.historyPath ? '检查路径，或换成上级目录再试。' : '输入一个文件或目录路径，查看相关改动。'));
+  put(controls, path.wrap, button(t('history.query'), refresh, 'button-primary'));
+  const panel = el('section', 'list-panel'); panel.setAttribute('aria-label', t('history.label'));
+  if (!data.items?.length) panel.append(message(t('history.empty'), state.historyPath ? t('history.emptyPath') : t('history.emptyStart')));
   else for (const item of data.items) {
     const details = el('details', 'history-entry');
     const summary = el('summary');
-    put(summary, el('strong', '', `${item.agent || '未知'} · ${item.tool || '未知工具'}`), span(item.statusText || item.status || '未知'), span(` · ${relative(item.ts)}`, 'mono'));
+    put(summary, el('strong', '', `${item.agent || t('common.unknown')} · ${item.tool || t('history.unknownTool')}`), span(historyText(item.statusText, language) || t(Object.hasOwn(en, 'history.status.' + item.status) ? 'history.status.' + item.status : 'common.unknown')), span(` · ${relative(item.ts)}`, 'mono'));
     const context = typeof item.context === 'string' ? item.context : item.context?.snippet;
     const request = typeof item.request === 'string' ? item.request : item.request?.snippet;
-    put(details, summary, el('p', 'detail-body', context || '（没有关联的请求摘要）'));
-    if (request) details.append(el('p', 'detail-body muted', `再往前最近的请求（更早，未必相关）：${request}`));
-    if (item.files?.length) details.append(el('p', 'mono muted', item.files.join(' · ')));
-    details.append(el('pre', 'history-diff', item.diff || '（没有可显示的脱敏改动）'));
+    put(details, summary, el('p', 'detail-body', context || t('history.noContext')));
+    if (request) details.append(el('p', 'detail-body muted', t('history.previousRequest', { request })));
+    if (item.fileEntries?.length || item.files?.length) details.append(el('p', 'mono muted', item.fileEntries ? item.fileEntries.map((entry) => entry.op + ' ' + (entry.path ?? t('history.pathUnknown')) + (entry.moveTo ? ' → ' + entry.moveTo : '')).join(' · ') : item.files.join(' · ')));
+    details.append(el('pre', 'history-diff', historyText(item.diff, language) || t('history.noDiff')));
     panel.append(details);
   }
   clear(byId('workspace')).append(panel);
 }
 
+/** 按当前语言更新 html lang、静态文本标题和纯文本 aria-label；无参数和返回值。 */
+function renderStatic() {
+  document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+  for (const node of document.querySelectorAll('[data-i18n]')) node.textContent = t(node.dataset.i18n);
+  for (const node of document.querySelectorAll('[data-i18n-aria]')) node.setAttribute('aria-label', t(node.dataset.i18nAria));
+  byId('language').value = language;
+}
+/** 就地重绘当前页面而不重新请求；无参数和返回值，保留页面与选择状态。 */
+function repaint() {
+  renderStatic(); renderChrome(); renderFlash();
+  if (!launchToken) { byId('auth-warning').textContent = t('auth.missing'); return; }
+  if (state.cache.presence) renderCollision(state.cache.presence);
+  if (state.page === 'memories' && (state.loading || state.loadError)) renderMemoryControls(state.cache.memories || { items: [] });
+  if (state.loadError) { showError(state.page, state.loadError, refresh); return; }
+  if (state.loading) { clear(byId('workspace')).append(skeleton()); return; }
+  const data = state.cache[state.page];
+  if (data) ({ memories: renderMemories, handoffs: renderHandoffs, pending: renderPending, presence: renderPresence, history: renderHistory })[state.page](data);
+}
+/** 切换语言 value 并尽力持久化；无返回值，同时保留表单草稿和展开状态。 */
+function changeLanguage(value) {
+  language = normalizeLanguage(value);
+  try { localStorage.setItem(LANGUAGE_KEY, language); } catch { /* 偏好写入失败不妨碍本页使用。 */ }
+  // 坑：重绘会创建新表单节点；先保留草稿和展开状态，避免切换语言丢掉尚未提交的输入。
+  const fields = [...document.querySelectorAll('main input, main textarea, main select')].map((node) => node.value);
+  const expanded = [...document.querySelectorAll('main details')].map((node) => node.open);
+  repaint();
+  document.querySelectorAll('main input, main textarea, main select').forEach((node, index) => { if (fields[index] !== undefined) node.value = fields[index]; });
+  document.querySelectorAll('main details').forEach((node, index) => { node.open = !!expanded[index]; });
+}
+byId('language').addEventListener('change', (event) => changeLanguage(event.target.value));
+renderStatic();
 byId('local-address').textContent = location.host;
 for (const nav of byId('nav-items').querySelectorAll('button[data-page]')) nav.addEventListener('click', () => changePage(nav.dataset.page));
 refresh();

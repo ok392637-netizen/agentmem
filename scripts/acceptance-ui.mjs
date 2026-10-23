@@ -1,4 +1,5 @@
-// memo ui 验收：真实 CLI 起服务，所有数据和会话夹具只在临时 HOME 内。
+// memo ui 验收脚本：位于独立验收层，由开发者运行，调用真实 CLI 和 HTTP 服务。
+// 核心数据流：在临时 HOME 构造夹具、发起请求、核对文件与响应，再输出逐项结果。
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -7,6 +8,7 @@ import path from 'node:path';
 import net from 'node:net';
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
+import { parse } from 'acorn';
 
 const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
@@ -58,23 +60,83 @@ const ENV = {
   NODE_OPTIONS: [process.env.NODE_OPTIONS, `--import=${pathToFileURL(MODEL_LOADER).href}`].filter(Boolean).join(' '),
 };
 const results = [];
+const I18N_FILE = path.join(REPO, 'ui', 'i18n.js');
+let i18n = {};
+try { i18n = await import(pathToFileURL(I18N_FILE).href); } catch { /* L1 和 L3 会报告模块缺失。 */ }
+const { en, zh, resolveLanguage } = i18n;
+
+// 从用户可见文案 value 提取命名参数；返回去重排序后的占位符，顺序不影响双语一致性断言。
+/** 提取用户可见文案 value 的命名参数；返回排序后的集合，供 L1 比较两种语言占位符。 */
+function placeholders(value) {
+  return [...new Set(String(value).match(/\{[a-zA-Z][\w]*\}/g) || [])].sort().join(',');
+}
+
+// 从源码 source 剔除注释，kind 区分 HTML 与 JS；返回仍含全部文案的文本。
+// 坑：正则里的 // 不是注释，因此 JS 用解析器定位注释范围；解析失败交给 L2 报红。
+/** 去掉源码 source 中 kind 指定的 HTML 或 JS 注释；返回剩余文本，供 L2 检查硬编码中日韩字符且不误判正则字面量。 */
+function withoutComments(source, kind) {
+  if (kind === 'html') return source.replace(/<!--[\s\S]*?-->/g, '');
+  const ranges = [];
+  parse(source, { ecmaVersion: 'latest', sourceType: 'module', onComment: (_block, _text, start, end) => ranges.push([start, end]) });
+  let offset = 0, result = '';
+  for (const [start, end] of ranges) { result += source.slice(offset, start); offset = end; }
+  return result + source.slice(offset);
+}
+
+const enKeys = en && typeof en === 'object' ? Object.keys(en).sort() : [];
+const zhKeys = zh && typeof zh === 'object' ? Object.keys(zh).sort() : [];
+const dictionaryGap = [...new Set([...enKeys, ...zhKeys])].filter(key => !enKeys.includes(key) || !zhKeys.includes(key)
+  || typeof en[key] !== 'string' || !en[key].trim() || typeof zh[key] !== 'string' || !zh[key].trim()
+  || placeholders(en[key]) !== placeholders(zh[key]));
+ok('L1 双语词典 key、非空值与参数占位符一致', enKeys.length > 0 && enKeys.join('\n') === zhKeys.join('\n') && dictionaryGap.length === 0,
+  `en=${enKeys.length} zh=${zhKeys.length} 差异=${dictionaryGap.slice(0, 12).join(',') || '无'}`);
+
+const uiFiles = ['index.html', ...fs.readdirSync(path.join(REPO, 'ui')).filter(file => file.endsWith('.js') && file !== 'i18n.js')];
+const cjkFiles = uiFiles.filter(file => {
+  try { return /[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/u.test(
+    withoutComments(fs.readFileSync(path.join(REPO, 'ui', file), 'utf8'), file.endsWith('.html') ? 'html' : 'js')); }
+  catch { return true; }
+});
+ok('L2 HTML 与非词典 JS 去注释后无中日韩字符', cjkFiles.length === 0, `违规文件=${cjkFiles.join(',') || '无'}`);
+
+const languageCases = [
+  [{ getItem: () => null }, 'en'],
+  [{ getItem: () => 'fr' }, 'en'],
+  [{ getItem: () => { throw new Error('storage unavailable'); } }, 'en'],
+  [{ getItem: key => key === 'agentmem.language' ? 'zh' : null }, 'zh'],
+];
+let languageActual = [];
+try { languageActual = languageCases.map(([storage]) => resolveLanguage(storage)); } catch (error) { languageActual = [String(error)]; }
+ok('L3 缺失、非法、异常存储回退英文，zh 可选', languageActual.length === languageCases.length
+  && languageCases.every(([, expected], i) => languageActual[i] === expected),
+  `实际=${languageActual.join(',')} 期望=${languageCases.map(([, expected]) => expected).join(',')}`);
+// 记录验收项 name 的 pass 结果，detail 是失败定位线索；返回空值，由统一汇总决定进程退出码。
+/** 记录名为 name 的断言是否 pass，detail 是失败定位信息；无返回值，失败后继续跑完其余检查。 */
 function ok(name, pass, detail = '') {
   results.push({ name, pass: !!pass });
   console.log(`${pass ? 'PASS' : 'FAIL'}  ${name}${detail ? `\n      ${detail}` : ''}`);
 }
+// 以身份 agent 执行真实 memo CLI 参数 args；返回退出码与输出，用独立入口交叉核对 UI。
+/** 在临时库中调用 CLI，args 是命令参数，agent 是本次写入归属；返回退出码和输出。 */
 function cli(args, agent = 'human') {
   const r = spawnSync(process.execPath, [CLI, ...args], { cwd: REPO, env: { ...ENV, AGENTMEM_AGENT: agent }, encoding: 'utf8' });
   return { code: r.status, out: String(r.stdout), err: String(r.stderr) };
 }
+// 读取临时库中目录 dir、身份 agent 的完整 JSONL 行；返回记录数组，缺文件按空列表处理。
+/** 读取临时库 dir 中 agent 的 JSONL 记录；返回解析后的记录数组，缺失文件视为空。 */
 function lines(dir, agent) {
   try { return fs.readFileSync(path.join(HOME, dir, `${agent}.jsonl`), 'utf8').split('\n').filter(Boolean).map(JSON.parse); }
   catch { return []; }
 }
+// 将待审业务候选 cand 写入临时库；返回空值，让 HTTP 审核使用真实磁盘夹具。
+/** 将候选 cand 写入临时待审目录；无返回值，供后续通过、驳回与锁测试消费。 */
 function pending(cand) {
   const dir = path.join(HOME, 'pending');
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, `${cand.id}.json`), `${JSON.stringify(cand)}\n`);
 }
+// 向系统申请一个本机空闲端口并释放；返回端口号，避免验收占用默认 UI 端口。
+/** 临时占用再释放一个回环端口；返回可用端口号，避免并行验收互相冲突。 */
 function availablePort() {
   return new Promise((resolve, reject) => {
     const s = net.createServer();
@@ -100,6 +162,8 @@ const token = stdout.match(/#t=([^\s]+)/)?.[1] || '';
 ok('S1 只监听 127.0.0.1 并打印随机令牌地址', started && token.length >= 28,
   `exit=${child.exitCode} url=${stdout.trim().slice(0, 90)} err=${stderr.trim().slice(0, 100)}`);
 
+// 请求当前验收服务的路由 url；method/body/headers 是业务请求，tokenHeader 控制认证反例；返回状态、头和数据。
+/** 请求本机 UI：url 是路由，method/body 描述调用，headers 是附加头，tokenHeader 决定是否带启动令牌；返回解析后的 HTTP 结果。 */
 async function req(url, { method = 'GET', body, headers = {}, tokenHeader = true } = {}) {
   try {
     const h = { ...headers };
@@ -112,7 +176,96 @@ async function req(url, { method = 'GET', body, headers = {}, tokenHeader = true
     return { status: r.status, headers: r.headers, data, raw };
   } catch (e) { return { status: 0, headers: new Headers(), data: {}, raw: String(e) }; }
 }
+// 向写入路由 route 发送业务 body，options 覆盖默认头；返回 HTTP 结果，复用同一令牌处理。
+/** 以 route 和 JSON body 发起写请求，options 覆盖请求配置；返回 req 的结果。 */
 const post = (route, body, options) => req(route, { method: 'POST', body, ...options });
+// 用独立临时库启动真实服务：fault 指定底层失败点；返回业务调用的 HTTP 结果，避免污染主验收库。
+/** 在独立临时库启动真实服务触发 fault 注入；返回 HTTP 结果，隔离错误用例避免污染主验收状态。 */
+async function isolatedError(fault) {
+  const probeHome = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-ui-error-'));
+  const probeLog = path.join(probeHome, 'log');
+  const marker = path.join(probeHome, 'inject-error');
+  const hook = path.join(probeHome, 'failure-hook.mjs');
+  fs.writeFileSync(hook, `
+import fs from 'node:fs';
+import net from 'node:net';
+const log = ${JSON.stringify(probeLog)};
+const marker = ${JSON.stringify(marker)};
+const fault = ${JSON.stringify(fault)};
+const injected = () => Object.assign(new Error('isolated test fault'), { code: 'EIO' });
+const append = fs.appendFileSync.bind(fs);
+fs.appendFileSync = (...args) => {
+  if (fs.existsSync(marker) && (fault === 'forget' || fault === 'undo') && String(args[0]) === log + ${JSON.stringify(path.sep + 'human.jsonl')}
+    && String(args[1]).includes('"forget":')) throw injected();
+  return append(...args);
+};
+const readDir = fs.readdirSync.bind(fs);
+fs.readdirSync = (...args) => {
+  if (fs.existsSync(marker) && fault === 'internal' && String(args[0]) === log) throw injected();
+  return readDir(...args);
+};
+const createServer = net.createServer.bind(net);
+net.createServer = (...args) => {
+  if (fs.existsSync(marker) && fault === 'lock') throw injected();
+  return createServer(...args);
+};
+`);
+  const probePort = await availablePort();
+  const probeBase = `http://127.0.0.1:${probePort}`;
+  const probeEnv = { ...ENV, AGENTMEM_HOME: probeHome, AGENTMEM_FAULT: fault === 'torn' ? 'commit-torn' : '',
+    NODE_OPTIONS: `${ENV.NODE_OPTIONS} --import=${pathToFileURL(hook).href}` };
+  const service = spawn(process.execPath, [CLI, 'ui', '--port', String(probePort), '--no-open'], {
+    cwd: REPO, env: probeEnv, stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let output = '', error = '';
+  service.stdout.on('data', chunk => { output += chunk; });
+  service.stderr.on('data', chunk => { error += chunk; });
+  try {
+    for (let i = 0; i < 80 && !output.includes('/#t=') && service.exitCode === null; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const probeToken = output.match(/#t=([^\s]+)/)?.[1];
+    if (!probeToken) return { status: 0, data: {}, detail: `service exit=${service.exitCode} ${error.slice(0, 100)}` };
+    // 仅对这次进程及临时 HOME 发请求；token 不落文件，marker 控制何时开始故障注入。
+    // route/body/method 指定当前业务请求；返回解析后的 HTTP 状态与 JSON，避免把异常伪造成响应。
+    const send = async (route, body, method = 'POST') => {
+      const response = await fetch(`${probeBase}${route}`, { method,
+        headers: { 'X-Agentmem-Token': probeToken, 'Content-Type': 'application/json' },
+        body: method === 'POST' ? JSON.stringify(body) : undefined });
+      return { status: response.status, data: await response.json() };
+    };
+    if (fault === 'forget') {
+      const original = await send('/api/add', { title: 'synthetic original', text: 'synthetic body', type: 'note' });
+      if (original.status !== 200) return { ...original, detail: 'setup add failed' };
+      fs.writeFileSync(marker, '1');
+      return await send('/api/edit', { id: original.data.record.id, title: 'synthetic edit', text: 'synthetic body', type: 'note' });
+    }
+    if (fault === 'undo') {
+      const original = await send('/api/add', { title: 'synthetic original', text: 'synthetic body', type: 'note' });
+      if (original.status !== 200) return { ...original, detail: 'setup add failed' };
+      const edited = await send('/api/edit', { id: original.data.record.id, title: 'synthetic edit', text: 'synthetic body', type: 'note' });
+      if (edited.status !== 200) return { ...edited, detail: 'setup edit failed' };
+      fs.writeFileSync(marker, '1');
+      return await send('/api/undo-edit', { id: edited.data.record.id, previousId: original.data.record.id });
+    }
+    if (fault === 'internal') {
+      fs.writeFileSync(marker, '1');
+      return await send('/api/memories', undefined, 'GET');
+    }
+    const review = { id: crypto.randomUUID(), ts: new Date().toISOString(), agent: 'human', model: 'stub',
+      kind: 'experience', type: 'fact', title: 'synthetic review', text: 'synthetic body' };
+    const dir = path.join(probeHome, 'pending');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, `${review.id}.json`), JSON.stringify(review));
+    if (fault === 'lock') fs.writeFileSync(marker, '1');
+    return await send('/api/review', { id: review.id, decision: 'approve' });
+  } catch (failure) { return { status: 0, data: {}, detail: String(failure) }; }
+  finally {
+    if (service.exitCode === null) { service.kill(); await new Promise(resolve => service.once('exit', resolve)); }
+  }
+}
+// 以原始路径 route 和请求头 headers 发本机 GET；返回状态和正文，用于检验浏览器会规范化的 Host/路径反例。
+/** 按原始 route 和 headers 发送本机 GET；返回状态与正文，用于保留浏览器会自动规范化的 Host 与路径反例。 */
 function rawRequest(route, headers = {}) {
   return new Promise(resolve => {
     const r = http.request({ hostname: '127.0.0.1', port, path: route, method: 'GET', headers }, response => {
@@ -180,6 +333,13 @@ if (started) {
     && healthy.headers.get('x-content-type-options') === 'nosniff'
     && healthy.headers.get('referrer-policy') === 'no-referrer'
     && !/<script(?![^>]*\bsrc=)/i.test(healthy.raw) && !/\sstyle=/.test(healthy.raw));
+  const i18nAsset = await req('/i18n.js', { tokenHeader: false });
+  ok('L5 i18n.js 在静态白名单且继承 CSP/nosniff，并纳入 S5 扫描',
+    i18nAsset.status === 200 && jsFiles.includes('i18n.js')
+    && i18nAsset.headers.get('content-security-policy') === csp
+    && i18nAsset.headers.get('x-content-type-options') === 'nosniff'
+    && !forbidden.test(source),
+  `status=${i18nAsset.status} 扫描=${jsFiles.includes('i18n.js')} CSP=${i18nAsset.headers.get('content-security-policy') === csp}`);
   // S7：改动 diff 内的口令不能从 API 泄露；夹具和 CLI 走同一段临时会话。
   const historyFile = path.join(SOURCES, 'ui-history.jsonl');
   const changed = path.join(HOME, 'sample.ts');
@@ -254,6 +414,8 @@ if (started) {
     && restore.data?.record?.tags?.includes(`restored-from:${target}`)
     && cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(restore.data?.record?.id || 'no-id'));
 
+  // 根据编号 id、经验或交接 kind、展示标题 title 构造真实待审候选；返回带会话引证的磁盘夹具。
+  /** 按编号 id、类别 kind 和标题 title 构造真实候选夹具；返回带引证和文件操作的磁盘对象。 */
   const candidate = (id, kind, title) => {
     const quote = `${title} 的原会话引证`;
     const common = {
@@ -400,6 +562,77 @@ if (started) {
     gateReady && linkMade && response1.status === 403 && response2.status === 403
     && !response1.raw.includes(outsideMarker) && !response2.raw.includes(outsideMarker),
     `q1=${response1.status} q2=${response2.status} gate=${gateReady} 泄露=${response1.raw.includes(outsideMarker)}/${response2.raw.includes(outsideMarker)} ${raceError.slice(0, 100)}`);
+
+  const invalidCandidate = { ...candidate(crypto.randomUUID(), 'experience', 'invalid candidate'), agent: '../invalid' };
+  pending(invalidCandidate);
+  pending(accepted);
+  // HTTP 逐项触发实际错误；每组写明预期 code、状态及真实服务响应，防止只检查词典自报。
+  const errorCases = [
+    ['invalid_host', 403, { status: wrongHost.status, data: JSON.parse(wrongHost.body) }],
+    ['invalid_token', 401, noToken[0]],
+    ['write_method_not_allowed', 405, getWrite[0]],
+    ['invalid_origin', 403, foreign[0]],
+    ['json_content_type_required', 415, plain[0]],
+    ['reject_reason_required', 400, await post('/api/review', { id: crypto.randomUUID(), decision: 'reject', reason: '' })],
+    ['review_lock_busy', 409, busy],
+    ['memory_not_found', 404, await req('/api/memory?id=does-not-exist')],
+    ['request_too_large', 413, await post('/api/add', { title: 'large', text: 'x'.repeat(1024 * 1024), type: 'note' })],
+    ['invalid_json', 400, await post('/api/add', '{')],
+    ['json_object_required', 400, await post('/api/add', '[]')],
+    ['unsupported_fields', 400, await post('/api/add', { title: 'test', surprise: 1 })],
+    ['invalid_id', 400, await req('/api/memory?id=..')],
+    ['invalid_string', 400, await post('/api/add', { title: 7, text: 'test' })],
+    ['invalid_tags', 400, await post('/api/add', { title: 'test', tags: [7] })],
+    ['memory_content_required', 400, await post('/api/add', {})],
+    ['invalid_review_decision', 400, await post('/api/review', { id: crypto.randomUUID(), decision: 'maybe' })],
+    ['read_method_not_allowed', 405, await req('/api/memories', { method: 'POST', body: {} })],
+    ['invalid_page', 400, await req('/api/memories?page=0')],
+    ['raw_history_forbidden', 400, rawHistory],
+    ['api_not_found', 404, await req('/api/unknown')],
+    ['path_not_found', 404, await req('/not-an-asset')],
+    ['static_method_not_allowed', 405, await req('/', { method: 'POST', body: {} })],
+    ['data_boundary', 403, response1],
+    ['memory_not_editable', 409, await post('/api/edit', { id: first.id, title: 'test', text: 'test' })],
+    ['restore_not_forgotten', 409, await post('/api/restore', { id: restore.data.record.id })],
+    ['undo_edit_conflict', 409, await post('/api/undo-edit', { id: restore.data.record.id, previousId: first.id })],
+    ['review_candidate_not_found', 404, await post('/api/review', { id: crypto.randomUUID(), decision: 'approve' })],
+    ['review_candidate_invalid', 400, await post('/api/review', { id: invalidCandidate.id, decision: 'approve' })],
+    ['review_already_decided', 409, await post('/api/review', { id: accepted.id, decision: 'approve' })],
+    ['edit_partial_save', 503, await isolatedError('forget')],
+    ['undo_partial_save', 503, await isolatedError('undo')],
+    ['review_lock_unavailable', 503, await isolatedError('lock')],
+    ['review_not_confirmed', 503, await isolatedError('torn')],
+    ['internal_error', 500, await isolatedError('internal')],
+  ];
+  const errorCodes = [
+    'invalid_id', 'invalid_string', 'invalid_tags', 'memory_content_required', 'request_too_large',
+    'invalid_json', 'json_object_required', 'unsupported_fields', 'invalid_host', 'path_not_found',
+    'static_method_not_allowed', 'invalid_token', 'write_method_not_allowed', 'invalid_origin',
+    'json_content_type_required', 'invalid_review_decision', 'reject_reason_required',
+    'read_method_not_allowed', 'invalid_page', 'raw_history_forbidden', 'api_not_found',
+    'data_boundary', 'memory_not_found', 'memory_not_editable', 'edit_partial_save',
+    'restore_not_forgotten', 'undo_edit_conflict', 'undo_partial_save', 'review_lock_busy',
+    'review_lock_unavailable', 'review_candidate_not_found', 'review_candidate_invalid',
+    'review_already_decided', 'review_not_confirmed', 'internal_error',
+  ];
+  const badResponses = errorCases.filter(([expected, status, response]) => response.status !== status
+    || response.data?.code !== expected || typeof response.data?.error !== 'string' || !response.data.error);
+  const missingTranslations = errorCodes.filter(code => !en?.[`error.${code}`] || !zh?.[`error.${code}`]);
+  const serverOnly = serverSource.slice(serverSource.indexOf('const server = http.createServer'));
+  const declaredCodes = [serverOnly, fs.readFileSync(path.join(REPO, 'lib', 'memory-data.mjs'), 'utf8')]
+    .flatMap(sourceText => [...sourceText.matchAll(/\b(?:fail|problem)\(\s*\d+\s*,\s*'([a-z_]+)'/g)].map(match => match[1]));
+  const unregisteredCodes = declaredCodes.filter(code => !errorCodes.includes(code)
+    || !en?.[`error.${code}`] || !zh?.[`error.${code}`]);
+  const observedErrors = [...noToken, ...badToken, ...noTokenPost, ...getWrite, ...plain, ...foreign,
+    ...traversal.map(response => ({ status: response.status, data: JSON.parse(response.body) })),
+    { status: wrongPort.status, data: JSON.parse(wrongPort.body) }, response2, ...errorCases.map(([, , response]) => response)];
+  const unlabeledErrors = observedErrors.filter(response => response.status < 400 || response.status >= 600
+    || typeof response.data?.code !== 'string' || !response.data.code
+    || typeof response.data?.error !== 'string' || !response.data.error
+    || !en?.[`error.${response.data?.code}`] || !zh?.[`error.${response.data?.code}`]);
+  ok('L4 每种 UI 错误有稳定 code 与双语文案，35 种真实 HTTP 失败逐一命中',
+    badResponses.length === 0 && missingTranslations.length === 0 && unlabeledErrors.length === 0 && unregisteredCodes.length === 0,
+    `错误响应=${badResponses.map(([expected, status, response]) => `${expected}:${response.status}/${status}:${response.data?.code || '无code'}`).join(',') || '无'} 词典缺失=${missingTranslations.join(',') || '无'} 源码未登记=${unregisteredCodes.join(',') || '无'} 无码响应=${unlabeledErrors.length}/${observedErrors.length}`);
 
   // S8：绝对路径模型标识会让 UI 服务进程触碰库外文件，启动时就应拒绝。
   const invalidModelPort = await availablePort();
