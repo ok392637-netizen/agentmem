@@ -1,10 +1,12 @@
-// SPEC.md §7 六条验收，全部走真实 CLI 子进程，用临时 AGENTMEM_HOME。
+// 核心记忆层验收，由开发者直接运行；真实 CLI 子进程连接临时 AGENTMEM_HOME。
+// 数据流：合成旧库（或 AGENTMEM_LEGACY_DB 指定的只读源库）→ 迁移日志 → 检索与精排断言；不输出记忆内容。
 import { execFileSync, execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
+import Database from 'libsql';
 
 const run = promisify(execFile);
 // 按脚本自己的位置推算仓库：原来写死成主仓库的路径，在 worktree / 副本里跑时测的其实是主仓库的代码
@@ -12,18 +14,82 @@ const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-test-'));
 // 模型缓存指向机器上那一份 —— 临时 HOME 每次都是空的，跟着它走会每跑一次验收重下 130MB 模型。
+// agent 是本次命令的记忆归属，extra 是故障或模型配置覆盖；返回始终使用临时数据目录的子进程环境。
 const env = (agent, extra = {}) => ({
   ...process.env, AGENTMEM_HOME: HOME, AGENTMEM_AGENT: agent,
   AGENTMEM_MODEL_CACHE: process.env.AGENTMEM_MODEL_CACHE || path.join(os.homedir(), '.agentmem', 'model-cache'), ...extra,
 });
 
 const results = [];
+// 记录单条验收；n 是验收编号和名称，pass 是断言结果，detail 仅放诊断数字或状态；无返回值，保留失败后继续验收。
 const ok = (n, pass, detail) => { results.push({ n, pass, detail }); console.log(`${pass ? 'PASS' : 'FAIL'}  ${n}\n      ${detail}`); };
 
+// 调用真实 CLI；agent 决定归属，args 是命令参数，opts 可指定报到目录；返回标准输出，失败交给验收捕获。
 function cli(agent, args, opts = {}) {
   return execFileSync(process.execPath, [CLI, ...args], {
     env: env(agent), encoding: 'utf8', cwd: opts.cwd || REPO, stdio: ['pipe', 'pipe', 'pipe'],
   });
+}
+
+// 构造迁移器实际读取的旧版表；file 是本轮临时源库位置，返回写入的精确行数。
+// 固定语料包含锁故障、相近但不同的技术问题与跨主题干扰项，既验证迁移也保留精排分离和批次稳定性的压力。
+// 天气寒暄条目描述界面而非气象答案，让无关查询进入粗筛后实际接受精排，避免只测到跳过精排的分支。
+function createLegacyFixture(file) {
+  const rows = [
+    ['claude-memo 的孤儿进程占用数据库锁',
+      '合成故障：父进程退出后，claude-memo 的后台孤儿进程仍持有 SQLite 连接，写入报 database is locked。先查出占用数据库的进程及其父进程，确认是遗留任务后结束该孤儿进程，等待连接释放，再重新打开数据库并重试迁移。'],
+    ['SQLite 查询计划使用索引', '用 EXPLAIN QUERY PLAN 查看查询计划；给经常过滤的字段建立索引，再比较扫描行数。'],
+    ['数据库备份完整性检查', '复制数据库前使用备份接口创建一致快照；恢复到临时目录后执行完整性检查。'],
+    ['事务边界与失败回滚', '把同一业务操作的多次写入放进一个事务，注入中途失败后验证没有部分提交。'],
+    ['子进程退出码的传播', '批处理工具应等待子进程结束并检查退出码，不能仅靠输出中的成功字样判断完成。'],
+    ['终端输出按行缓冲', '标准输出分块到达时先保留不完整尾行，下一个数据块抵达后拼接，最后才解析 JSON。'],
+    ['连接池容量与排队', '服务端连接池应设置容量和等待超时，用并发请求测量排队耗时，避免无限扩容。'],
+    ['定时任务的互斥', '同一任务再次触发时先判断前一次是否结束；用进程间互斥机制避免两个任务同时执行。'],
+    ['面包发酵时间', '面团发酵用体积和手指按压后的回弹判断，室温变化时不要只看计时器。'],
+    ['水彩纸吸水差异', '棉浆纸适合多层罩染，先在边角测试含水量，再绘制大面积渐变。'],
+    ['陶杯釉色试片', '每种新釉先制作编号试片，记录烧成温度和保温时间，再用于正式作品。'],
+    ['吉他换弦后的调音', '新弦安装后轻拉伸并多次调音，等张力稳定后再检查琴桥和音准。'],
+    ['素描明暗分组', '先把物体分成亮部和暗部两组，再细化边缘，避免一开始就追逐局部细节。'],
+    ['棋盘残局练习', '练习王和兵的残局时先判断关键格，再计算双方轮流行棋后的局面。'],
+    ['盆栽换盆排水', '换盆时检查底孔是否通畅，基质保持疏松，浇水后观察多余水分能否排出。'],
+    ['布料裁剪方向', '先确认经纬和图案方向，再排版裁剪；同一批衣片保持纹理一致。'],
+    ['摄影手动对焦', '近摄时放大取景画面检查焦点，使用固定支架减少轻微移动造成的失焦。'],
+    ['书籍装订留白', '排版时为装订侧预留额外空白，双页预览后确认正文没有靠近书脊。'],
+    ['天文望远镜校准', '先用低倍率目镜找到目标，再提高倍率，定期检查寻星镜与主镜指向是否一致。'],
+    ['咖啡手冲研磨', '控制水量和注水节奏后，每次只改变一个研磨变量，用相同杯子比较萃取结果。'],
+    ['CSS 网格布局', '给卡片容器设置自适应列宽，缩窄窗口后检查长标题是否撑破布局。'],
+    ['字体子集与字形', '导出字体子集前收集所用字符，检查标点和数字字形，避免正文出现空白方框。'],
+    ['动画关键帧节奏', '在动作转折处增加停顿，先检查整体轮廓，再调整局部缓入缓出曲线。'],
+    ['音频剪辑交叉淡化', '拼接两段录音时保留短暂重叠并使用交叉淡化，防止剪切点出现爆音。'],
+    ['图标像素对齐', '小尺寸图标的直线应对齐像素网格，在实际展示大小下检查边缘清晰度。'],
+    ['纸模型折痕顺序', '先压出主要折痕再粘接，封闭结构前确认内侧支撑片已经固定。'],
+    ['容器构建缓存', '把变化少的依赖安装层放在源码复制层之前，减少每次构建重复下载。'],
+    ['HTTP 条件请求', '资源响应附带实体标签，后续请求带上条件头，未变化时复用缓存内容。'],
+    ['无障碍键盘导航', '交互控件保持清晰的焦点样式，用键盘检查进入和退出弹窗的顺序。'],
+    ['多语言日期显示', '存储统一时间值，展示时按用户的语言和时区格式化，测试跨日边界。'],
+    ['地图符号图例', '给不同类别使用可区分的形状和颜色，缩小地图后检查图例仍能对应。'],
+    ['曲线拟合留出验证', '拟合模型前留出验证样本，用未参与拟合的数据检查曲线是否过度贴合。'],
+    ['烘焙模具容量', '更换模具时先按底面积估算面糊量，再检查成品中心熟度和表面颜色。'],
+    ['毛线样片密度', '正式编织前制作样片并清洗晾干，再按实际针数和行数计算成品尺寸。'],
+    ['拼图边框分类', '先分离边缘拼块，再按色块和纹理分类，最后处理大面积相似图案。'],
+    ['磁盘文件校验', '复制归档后计算文件哈希并逐个比较，不能只靠文件名和大小确认内容相同。'],
+    ['版本发布标签', '发布前核对版本号、变更说明和构建产物，再创建与该版本对应的标签。'],
+    ['搜索框输入防抖', '输入停止一段时间后再发搜索请求，同时取消过时请求以避免旧结果覆盖新结果。'],
+    ['表格打印重复表头', '跨页打印时重复表头，检查分页预览中的列宽和页边距。'],
+    ['视频字幕时间轴', '字幕按完整语义分句，校准起止时间，快速播放时检查是否遮挡关键画面。'],
+    ['聊天界面的天气寒暄提示词', '聊天应用的欢迎语可以写成问候朋友，客户端只展示固定文本，不提供天气查询服务。'],
+  ];
+  const db = new Database(file);
+  try {
+    db.exec(`CREATE TABLE memories (
+      id INTEGER PRIMARY KEY, scope TEXT, type TEXT, title TEXT, content TEXT,
+      summary TEXT, tags TEXT, pinned INTEGER, created_at TEXT
+    )`);
+    const insert = db.prepare('INSERT INTO memories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)');
+    rows.forEach(([title, content], i) => insert.run(i + 1, 'synthetic', 'solution', title, content,
+      '虚构验收语料', i % 2 ? 'fixture,synthetic' : '["fixture","synthetic"]', i === 0 ? 1 : 0, '2024-01-02 03:04:05'));
+  } finally { db.close(); }
+  return rows.length;
 }
 
 // ---- 1. 两个 agent 并发各写 50 条，文件完整无交叉污染
@@ -33,6 +99,7 @@ for (let i = 0; i < 50; i++) {
   writes.push(run(process.execPath, [CLI, 'add', '--title', `乙方记录第${i}条 部署流程`], { env: env('beta'), cwd: REPO }));
 }
 await Promise.all(writes);
+// f 是待核对归属的日志文件名，返回完整记录行数；直接读真相源，避免索引把并发写入缺陷遮住。
 const countLines = (f) => fs.readFileSync(path.join(HOME, 'log', f), 'utf8').split('\n').filter(Boolean).length;
 const aLines = countLines('alpha.jsonl');
 const bLines = countLines('beta.jsonl');
@@ -85,27 +152,30 @@ ok('5 缺身份报错退出且不写入', code !== 0 && beforeFiles === afterFil
 
 // ---- 6. 迁移幂等
 const MIG = path.join(REPO, 'scripts', 'migrate-legacy.mjs');
-const SRC = 'D:\\claude-memo\\restored-20260912.sqlite';
+const externalLegacy = process.env.AGENTMEM_LEGACY_DB;
+const SRC = externalLegacy || path.join(HOME, 'synthetic-legacy.sqlite');
+const syntheticCount = externalLegacy ? null : createLegacyFixture(SRC);
 const m1 = execFileSync(process.execPath, [MIG, '--db', SRC], { env: env('x'), encoding: 'utf8', cwd: REPO });
 const legacyFile = path.join(HOME, 'log', 'legacy_claude-memo.jsonl');
 const n1 = fs.readFileSync(legacyFile, 'utf8').split('\n').filter(Boolean).length;
 const m2 = execFileSync(process.execPath, [MIG, '--db', SRC], { env: env('x'), encoding: 'utf8', cwd: REPO });
 const n2 = fs.readFileSync(legacyFile, 'utf8').split('\n').filter(Boolean).length;
-ok('6 迁移幂等', n1 === n2 && n1 > 180, `第一次 ${n1} 条，第二次仍 ${n2} 条；源库只读未改动`);
+ok('6 迁移幂等', n1 === n2 && (externalLegacy ? n1 > 0 : n1 === syntheticCount),
+  `第一次 ${n1} 条，第二次仍 ${n2} 条；${externalLegacy ? '外部只读源库，要求 >0' : `合成源库 ${syntheticCount} 条，要求精确相等`}`);
 
 // ---- 迁移后整体检索
 cli('alpha', ['reindex']);
-const legacyHit = cli('alpha', ['recall', '孤儿进程']);
-console.log(`\n迁移后检索历史记忆「孤儿进程」：\n${legacyHit.split('\n').slice(0, 3).map(s => `      ${s}`).join('\n')}`);
+const legacyHit = JSON.parse(cli('alpha', ['recall', '孤儿进程', '--json']).trim().split('\n').pop() || '[]');
+console.log(`\n迁移后检索：${legacyHit.length} 条，是否命中=${legacyHit.length > 0}`);
 
 // ---- 7. 精排把相关与无关分开（余弦做不到）
 // 实测：余弦相关 0.888–0.911 / 无关 0.859–0.886 **重叠**，所以门槛换成交叉编码器的 logit。
+// q 是相关性查询，返回带精排分的检索行；只解析输出末行，兼容 CLI 的前置状态信息。
 const rrOf = (q) => {
   const out = cli('alpha', ['recall', q, '--limit', '4', '--json']);
   return JSON.parse(out.trim().split('\n').pop() || '[]');
 };
-// 查询词要对得上这个临时库的语料（合成数据 + 第 6 条迁进来的 189 条历史记忆）。
-// 「孤儿进程锁死数据库」在历史记忆里确有其事，上面第 6 条末尾就用它验过能召回。
+// 两种源库都应覆盖同一故障语义；合成语料提供故障处理和多种无关主题，不复制私人记忆。
 const hit = rrOf('claude-memo 被孤儿进程锁死了数据库怎么办');
 const miss = rrOf('今天天气怎么样啊朋友');
 const hitTop = hit.length && typeof hit[0].rr === 'number' ? hit[0].rr : null;
@@ -133,6 +203,7 @@ ok('8 精排不可用时降级而不是崩', !crashed && degraded.trim().length 
 // 打成一批会让同一个 (查询, 条目) 对的分被邻居挪动 —— 实测 0.71 个 logit，
 // 而**注入门槛就建在这个分上**，摆动 0.71 等于门槛在抛硬币。
 // 这条闸把它钉住：谁为了「优化」把 rerank 改回批量，这里立刻红。
+// pool 是候选池大小，返回记忆 id 到精排分的映射；按 id 对齐共同候选，避免结果顺序干扰批次比较。
 const rrMap = (pool) => {
   const out = execFileSync(process.execPath, [CLI, 'recall', 'claude-memo 被孤儿进程锁死了数据库怎么办', '--limit', '30', '--json'], {
     env: { ...env('alpha'), AGENTMEM_RERANK_POOL: String(pool) },
@@ -178,6 +249,8 @@ const { appendRecord } = await import(pathToFileURL(path.join(REPO, 'lib', 'json
 const raceFile = path.join(HOME, 'race.jsonl');
 fs.writeFileSync(raceFile, `${JSON.stringify({ id: 'before' })}\n`, 'utf8');
 const realAppend = fs.appendFileSync;
+// 注入一次并发尾行；p 是目标日志，data 是当前待追加记录，rest 保留原写入选项；返回原调用结果。
+// 先还原写入函数再造半截行，模拟真实竞争而不让故障注入递归调用自己。
 fs.appendFileSync = function injected(p, data, ...rest) {
   fs.appendFileSync = realAppend;                                    // 只插这一次
   realAppend.call(fs, p, '{"id":"half-written-by-someone', 'utf8');  // 别人写到一半被杀
@@ -239,6 +312,7 @@ const a15 = spawn(process.execPath, [CLI, 'recall', '触发建索引甲'], {
   env: { ...env('alpha'), AGENTMEM_FAULT: `embed-wait:${gate15}` }, cwd: REPO, stdio: 'ignore',
 });
 const a15done = new Promise((r) => a15.on('exit', r));   // 起的同时就挂上：A 万一没停住、先退出了，也不会永远等下去
+// ms 是下一次屏障采样前等待的毫秒数；返回等待承诺，给子进程推进机会而不忙轮询。
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 for (let i = 0; i < 600 && !fs.existsSync(`${gate15}.entered`); i++) await sleep(100);
 const entered15 = fs.existsSync(`${gate15}.entered`);
@@ -269,6 +343,7 @@ try {
     env: { ...env('alpha'), AGENTMEM_FAULT: 'index-commit-fail' }, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
   });
 } catch (e) { err16 = String(e.stderr || e.message); }
+// 无参数；返回目标记录在全文和向量索引中的数量，用独立进程读盘，防止复用连接掩盖未提交事务。
 const peek = () => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
   "import Database from 'libsql';",
   'const db = new Database(process.argv[1]);',
@@ -287,6 +362,7 @@ ok('16 提交到一半失败：整批回滚（全文、向量都没有），下�
 // A 读完 alpha.jsonl（这时还没有目标）就停住；alpha add 目标、beta forget 它，再放行 A：A 读到 beta 的墓碑、处理掉，
 // 但 alpha 里那条它没读到。下一次同步读到 alpha 的那条 —— 原来当新记录插回去，以后一直检索得到。
 // 同一轮再覆盖一种：目标写在 A 列目录时还不存在的文件里（gamma.jsonl）。
+// id 是待检查的迟到记录，返回它在两个索引中的行数；独立连接确保看到落盘状态。
 const peekId = (id) => JSON.parse(execFileSync(process.execPath, ['--input-type=module', '-e', [
   "import Database from 'libsql';",
   'const db = new Database(process.argv[1]);',
@@ -294,6 +370,7 @@ const peekId = (id) => JSON.parse(execFileSync(process.execPath, ['--input-type=
   "const v = db.prepare('SELECT count(*) AS n FROM vec WHERE id=?').get(process.argv[2]).n;",
   'db.close(); console.log(JSON.stringify({ m, v }));',
 ].join('\n'), path.join(HOME, 'index.sqlite'), id], { cwd: REPO, encoding: 'utf8' }));
+// out 是 CLI 的新增记录回执，返回可供后续忘记和索引查询使用的 id；不依赖回执之外的内部状态。
 const idOf = (out) => (out.match(/已记录 ([0-9a-f-]{36})/) || [])[1];
 const gate17 = path.join(HOME, 'gate17');
 const a17 = spawn(process.execPath, [CLI, 'recall', '触发建索引己'], {
@@ -360,6 +437,7 @@ ok('19 旧索引里已经复活的记录：新代码第一次打开时按完整�
   `打开前 全文/向量 ${before19.m}/${before19.v}（模拟的复活）；打开后 ${after19.m}/${after19.v}（应为 0/0）`);
 
 // ---- 19b. 补墓碑时某个日志文件读不了（读的那一刻刚好不见了）：这次不能标「补完了」，下次读得到时补上（第二十三轮复核 P1）
+// 无参数；返回造旧索引子进程的输出，重置迁移标记并放回复活记录，让下一轮必须重新补墓碑。
 const resetOld = () => execFileSync(process.execPath, ['--input-type=module', '-e', [
   "import Database from 'libsql';",
   'const db = new Database(process.argv[1]);',

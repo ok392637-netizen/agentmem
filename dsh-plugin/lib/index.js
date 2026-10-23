@@ -1,5 +1,7 @@
 // ============================================================================
 // agentmem-dsh-recall —— 给 dsh 补上「自动唤起记忆」。
+// 由 dsh 的 Cordis 容器调用；读取安装器的路径记录，再调用 recall-hook.mjs。
+// 数据流：用户提问 → 召回 hook → 下游 user message；缺失脚本只记一次诊断并放行。
 //
 // 为什么不用官方的 dsh-hooks-claude-code：
 // 它把 Claude Code 的 UserPromptSubmit 挂在 `agent/pre-step` 上，开头有一行
@@ -24,9 +26,34 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm';
 export const name = 'agentmem-dsh-recall';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
-const HOOK = path.join(os.homedir(), 'dev', 'agentmem', 'bin', 'recall-hook.mjs');
+const HOOK_CONFIG = path.join(import.meta.dirname, '..', 'recall-hook.json');
+const HOOK = process.env.AGENTMEM_RECALL_HOOK || installedHook();
 const LOG = path.join(ROOT, 'dsh-recall.log');
+let missingHookLogged = false;
 
+// 读取安装器写在插件旁的仓库路径，无参数；返回绝对脚本路径，配置缺失或损坏时返回空串。
+// 不从用户目录猜仓库位置：插件被复制后，import.meta.dirname 已经不在源仓库里。
+function installedHook() {
+  try {
+    const { hook } = JSON.parse(fs.readFileSync(HOOK_CONFIG, 'utf8'));
+    return typeof hook === 'string' && path.isAbsolute(hook) ? hook : '';
+  } catch { return ''; }
+}
+
+// 检查已解析的脚本，无参数；返回能否尝试召回，并在本进程第一次缺失时记录路径和修复方法。
+// 在原消息处理之前短路，避免每轮触发失败子进程和重复日志；日志失败也不影响 dsh 继续。
+function hookAvailable() {
+  try { if (HOOK && fs.statSync(HOOK).isFile()) return true; } catch { /* 缺失或不可访问都按不可用处理 */ }
+  if (!missingHookLogged) {
+    missingHookLogged = true;
+    const target = (HOOK || `未配置；路径记录 ${HOOK_CONFIG}`).replace(/[\r\n]/g, ' ');
+    log(`召回脚本不可用：${target}；`
+      + '请重跑 node scripts/install-dsh-plugin.mjs，或设置 AGENTMEM_RECALL_HOOK 指向 bin/recall-hook.mjs。');
+  }
+  return false;
+}
+
+// 追加插件诊断；line 是本次运行状态或修复提示，无返回值；写盘失败不能阻断用户提问。
 function log(line) {
   try {
     fs.mkdirSync(ROOT, { recursive: true });
@@ -34,7 +61,7 @@ function log(line) {
   } catch { /* 日志写不了也不能挡路 */ }
 }
 
-// 把各种形状的 content 块摊平成文本。dsh 的消息 content 是块数组。
+// 提取消息文字；content 是 dsh 的原始消息正文，返回拼接文本；兼容字符串与块数组以覆盖不同消息来源。
 function blocksToText(content) {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -44,8 +71,8 @@ function blocksToText(content) {
     .join('\n');
 }
 
-// 用户那句话可能出现在三个地方，按可能性依次找。
-// 三处都试是因为 dsh 在不同步骤里把它放在不同位置 —— 只认一处就会像官方桥接那样漏掉。
+// 找到最近的用户提问；payload 是本步事件，downstream 是后续处理器提供的消息，返回提问或空串。
+// 坑：dsh 在不同步骤把提问放在不同位置，只查 offered continuation 会漏掉会话第一问。
 function findUserPrompt(payload, downstream) {
   const pools = [
     payload && payload.messages,
@@ -54,7 +81,7 @@ function findUserPrompt(payload, downstream) {
   ];
   for (const pool of pools) {
     if (!Array.isArray(pool)) continue;
-    // 从后往前找最近一条用户消息
+    // 续聊必须优先使用最新问题，避免用会话开头的问题召回。
     for (let i = pool.length - 1; i >= 0; i--) {
       const m = pool[i];
       if (!m || typeof m !== 'object') continue;
@@ -66,11 +93,14 @@ function findUserPrompt(payload, downstream) {
   return '';
 }
 
+// 注册召回处理器；ctx 是 Cordis 事件上下文，config 决定记忆归属，无返回值。
+// 每会话只尝试注入一次；处理器中的 next 负责取得下游结果，召回失败仍让它继续。
 export function apply(ctx, config = {}) {
   const agent = config.agent || 'dsh';
   const seen = new Set();   // 每会话只注入一次，和 claude/codex 的纪律一致
 
   ctx.on('agent/pre-step', async (payload, next) => {
+    if (!hookAvailable()) return next();
     const downstream = await next();
     try {
       if (!downstream || downstream.kind !== 'enter') return downstream;

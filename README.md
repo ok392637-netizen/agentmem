@@ -24,7 +24,7 @@
 
 > **关于这个仓库**：这是作者自己机器上的多 agent 记忆层，按自己的需求写，**只在 Windows 11 上实测过**，下文的「本机」「实测」都指那台机器。
 > Linux 的锁没验证过，macOS 上 scribe / review 会拒绝运行（见「已知边界」）。
-> 验收脚本用到 WMI、junction 这些 Windows 特有的东西；`acceptance-core.mjs` 第 6 条读的是作者本机的旧库，别的机器上会失败；
+> 验收脚本用到 WMI、junction 这些 Windows 特有的东西；`acceptance-core.mjs` 默认使用临时合成旧库，也可用 `AGENTMEM_LEGACY_DB` 指定只读源库；
 > 召回基准跑在作者的私人记忆库上，没有随仓库发布。所以它更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
 > 发布前复核留下、不挡发布的问题列在 [docs/known-issues.md](docs/known-issues.md)。MIT 许可。
 
@@ -33,7 +33,7 @@
 建议 Node.js 24：只实测过 24.15；代码用到了 Node 22 才有的接口，更低的版本肯定不行。
 
 ```bash
-git clone https://github.com/ok392637-netizen/agentmem.git ~/dev/agentmem   # 要接 dsh 就放这里，见下
+git clone https://github.com/ok392637-netizen/agentmem.git ~/dev/agentmem   # 可换成任意目录
 cd ~/dev/agentmem
 npm install
 npm link          # 把 memo 命令放到 PATH 上（npm 的全局 bin 目录要在 PATH 里）
@@ -155,8 +155,9 @@ memo pending           # 看待审的 + 被驳回的
   `node "<仓库>/bin/recall-hook.mjs" --agent codex`；然后先跑 `node scripts/codex-hook-trust.mjs --verify`（只对照、不改文件），
   对上了再 `--write` 登记 —— 没登记的 hook 会被 codex 静默跳过（见下面「六个接线上的坑」）。
   `--verify` 是拿 codex 配置里**已有**的登记条目验算法；全新的配置里一条都没有时，它验不了什么，只是列出缺哪几条。
-- dsh：`node scripts/install-dsh-plugin.mjs`，再确认 dsh 的 `web/cordis.patch.yml` 里有 `insert: agentmem-dsh-recall`。
-  ⚠️ 插件目前把召回脚本的路径写死成 `~/dev/agentmem/bin/recall-hook.mjs`，仓库不在这个位置时 dsh 的召回会**静默不生效**。
+- dsh：在仓库中运行 `node scripts/install-dsh-plugin.mjs`；安装器将该仓库的召回脚本路径写入插件副本，并只读检查 `~/.dsh/profiles/web/cordis.patch.yml` 的启用项（`insert: agentmem-dsh-recall`，或 `insert` 列表中的 `name: agentmem-dsh-recall`），缺失时提示手动添加。
+  可用 `--dsh-home <dsh 根目录>` 或 `--dest <插件目录>` 改安装位置；环境变量 `AGENTMEM_RECALL_HOOK` 可优先指定召回脚本。
+  ⚠️ 仓库移动后需重跑安装脚本或设置 `AGENTMEM_RECALL_HOOK`；找不到脚本时，插件在 `AGENTMEM_HOME`（默认 `~/.agentmem`）下的 `dsh-recall.log` 中每进程提示一次，dsh 照常继续。
 
 模型配置在 `~/.agentmem/scribes.json`（第一次跑 `scribe` / `review` / `handoff` 时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
 每家只写 `runner`（用哪种方式叫模型）和 `model`，**命令行由 agentmem 生成**，配置里写不了命令：
