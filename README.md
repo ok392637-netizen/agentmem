@@ -1,24 +1,60 @@
 # agentmem
 
-四个 agent（`claude` `codex` `kimi` `dsh`）共享的本地记忆。
-**不需要云端服务器、账号或同步。** 数据全在 `~/.agentmem`；想用鼠标看的话，可以起一个只在本机打开的网页界面（`memo ui`）。
+让几个编程 agent 共用一份本地记忆：一个 agent 踩过的坑，别的 agent 下次能搜到；
+谁正在动哪个目录、哪个文件被谁改过、这个仓库上次做到哪，都查得到。
 
-它只解决三件事：
+支持 Claude Code（`claude`）、Codex（`codex`）、作者用来跑 DeepSeek 模型的终端 agent（`dsh`）和 Kimi Code（`kimi`）。
+数据全在本机 `~/.agentmem`，是能直接 `cat` 的纯文本；**不需要服务器、账号或云同步**。
 
-1. **共享知识** —— 任一 agent 写的，其它 agent 能检索到
-2. **撞车预警** —— 我正要动的目录，别人是不是刚动过 / 正在动
-3. **归属** —— 每条记忆都知道是谁写的
+![memo ui：本机网页界面](docs/ui-desktop.png)
 
-> **关于这个仓库**：这是作者自己机器上的多 agent 记忆层，按自己的需求写、只在 Windows 11 上实测过。
-> 下文的「本机」「实测」都指那台机器。验收脚本只在 Windows 11 上跑过（用到 WMI、junction 这些 Windows 特有的东西）；
-> 召回基准里有作者私有记忆的 id，直接跑会失败 —— 更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
-> Linux 的锁没验证过，macOS 上 scribe/review 会拒绝运行（见「已知边界」）。MIT 许可。
+## 能做什么
+
+| | 怎么用 | 一句话 |
+|---|---|---|
+| 共享知识 | `memo add` / `memo recall` | 任一 agent 写的，其它 agent 能检索到；字面 + 语义两路粗筛，再用交叉编码器精排 |
+| 自动记忆 | 会话结束的 hook | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库（claude / codex / dsh） |
+| 提问前召回 | 提问的 hook | 每次提问前，把最相关的几条记忆注入上下文 |
+| 撞车预警 | `memo who` | 我正要动的目录，别人是不是刚动过 / 正在动 |
+| 归属 | 每条记录自带 | 每条记忆都知道是谁写的，没有默认身份 |
+| 代码修改历史 | `memo history` | 某个文件被哪个 agent、什么时候、在哪条请求的上下文里、用什么工具改过 |
+| 仓库交接点 | `memo recall --facts` | 这个仓库上次做到哪、没做完什么、下一步是什么 |
+| 网页界面 | `memo ui` | 只在本机打开：看 / 搜 / 改记忆，审候选，看交接点和修改历史 |
+
+> **关于这个仓库**：这是作者自己机器上的多 agent 记忆层，按自己的需求写，**只在 Windows 11 上实测过**，下文的「本机」「实测」都指那台机器。
+> Linux 的锁没验证过，macOS 上 scribe / review 会拒绝运行（见「已知边界」）。
+> 验收脚本用到 WMI、junction 这些 Windows 特有的东西；`acceptance-core.mjs` 第 6 条读的是作者本机的旧库，别的机器上会失败；
+> 召回基准跑在作者的私人记忆库上，没有随仓库发布。所以它更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
+> 发布前复核留下、不挡发布的问题列在 [docs/known-issues.md](docs/known-issues.md)。MIT 许可。
 
 ## 装
 
+需要 Node.js 24（作者用的是 24.15，更低的版本没测过）。
+
 ```bash
-cd ~/dev/agentmem && npm install
+git clone https://github.com/ok392637-netizen/agentmem.git
+cd agentmem
+npm install
+npm link          # 把 memo 命令放到 PATH 上
 ```
+
+第一次检索会从 Hugging Face 下载两个模型（`Xenova/multilingual-e5-small` 和 `Xenova/bge-reranker-base`，q8 量化；
+作者本机的缓存目录合计约 410 MB），放在 `~/.agentmem/model-cache`，想换位置就设 `AGENTMEM_MODEL_CACHE`。
+
+## 身份（必须先配）
+
+每个 agent 用自己的名字，**没有默认值** —— 记错归属比没有归属更糟。
+
+| Agent | 怎么配 |
+|---|---|
+| **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` |
+| **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` |
+| **kimi** | 配置里没有注入环境变量的地方 → 每次带 `--agent kimi` |
+| **dsh** | 同上 → 每次带 `--agent dsh` |
+
+kimi 和 dsh 把这句写进它们的指令文件即可：**「记忆用 `memo`，每次带 `--agent kimi`」**。
+自己在终端里用时，设一个 `AGENTMEM_AGENT`（比如 `human`）或者带 `--agent`。
+自动记忆和提问前召回还要接 hook，见下文「自动记忆」。
 
 ## 用
 
@@ -26,8 +62,8 @@ cd ~/dev/agentmem && npm install
 memo add --title "阿里云 DNS 主机记录只填前缀" --type pitfall --tags dns,aliyun
 memo recall 主机记录
 memo forget <id> --reason "记错了"   # 追加墓碑，原记录留着但不再被检索到
-memo who
-memo reindex
+memo who                         # 谁在线、在哪个目录，撞车提醒
+memo reindex                     # 索引坏了不用诊断，删掉重建
 memo history src/app.ts --diff   # 这个文件被哪个 agent、什么时候、在什么上下文里改过（见下文）
 memo recall --facts              # 这个仓库最近的交接点：已做 / 没做完 / 下一步（见下文）
 memo ui                          # 本机网页界面：看 / 搜 / 改记忆、审候选、看交接点和修改历史（见下文）
@@ -37,22 +73,6 @@ memo ui                          # 本机网页界面：看 / 搜 / 改记忆、
 
 （不加就不读 stdin。这是刻意的：agent 多半以管道方式起进程，
 “缺 --text 就自动读 stdin”会在那种管道上永久阻塞。）
-
-## 身份（必须配）
-
-每个 agent 用自己的名字，**没有默认值** —— 记错归属比没有归属更糟。
-
-| Agent | 怎么配 | 状态 |
-|---|---|---|
-| **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` | ✅ 已配 |
-| **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` | ✅ 已配 |
-| **kimi** | 配置里没有 env 段 → 每次带 `--agent kimi` | 走参数 |
-| **dsh** | 配置里没有 env 段 → 每次带 `--agent dsh` | 走参数 |
-
-kimi 和 dsh 的 `config.toml` / `settings.yaml` 里没有注入环境变量的地方，
-所以走 `--agent`。把这句写进它们的指令文件即可：
-**「记忆用 `memo`，每次带 `--agent kimi`」**。
-
 
 ## 数据长什么样
 
@@ -122,7 +142,19 @@ memo review            # 交叉审核，通过的进 log
 memo pending           # 看待审的 + 被驳回的
 ```
 
-模型配置在 `~/.agentmem/scribes.json`，**模型名一定会腐烂**所以外置在那里，不写死在代码里。
+**怎么接 hook**（`<仓库>` 换成你 clone 的位置）：
+
+- Claude Code：`~/.claude/settings.json` 的 `hooks` 里加
+  ```json
+  "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "node \"<仓库>/bin/auto.mjs\"" }] }],
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"<仓库>/bin/recall-hook.mjs\"", "timeout": 10 }] }]
+  ```
+- Codex：`~/.codex/hooks.json` 的 `Stop` 挂 `node "<仓库>/bin/auto.mjs" --agent codex`，`UserPromptSubmit` 挂
+  `node "<仓库>/bin/recall-hook.mjs" --agent codex`；然后先跑 `node scripts/codex-hook-trust.mjs --verify`（只对照、不改文件），
+  对上了再 `--write` 登记 —— 没登记的 hook 会被 codex 静默跳过（见下面「六个接线上的坑」）。
+- dsh：`node scripts/install-dsh-plugin.mjs`。
+
+模型配置在 `~/.agentmem/scribes.json`（第一次运行时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
 每家只写 `runner`（用哪种方式叫模型）和 `model`，**命令行由 agentmem 生成**，配置里写不了命令：
 
 | runner | 怎么叫 | 为什么这样 |
@@ -154,7 +186,7 @@ cmd 会再解释一遍参数 —— Codex 第二十轮复核实测，`model` 写
   （那段时间的触发全来自 codex exec；claude 的 SessionEnd 不杀）。
   修法：Windows 上经 WMI（`Win32_Process.Create`）起 worker，父进程是 WMI 服务、不在宿主的 Job 里、不继承任何句柄（hook 3.5 秒正常结束）。
   WMI 起的进程不继承环境变量（代理 `HTTPS_PROXY` 只在 hook 继承来的环境里），完整环境经 `Win32_ProcessStartup.EnvironmentVariables`
-  直接交过去（Unicode），**不落盘、不放命令行**（环境里有 API key；临时目录的权限不可控）。
+  直接交过去（Unicode），**不落盘、不放命令行**（环境里有 API key）。
   worker 用一个随机令牌核对环境交到了没有，没交到就不跑、在 `--home` 指的库里报出来。WMI 起不来就退回 spawn 并在 auto.log 记一笔。
   闸：`node scripts/acceptance-detach.mjs` —— 自己造一个 kill-on-close 的 Job 宿主（`scripts/jobhost.ps1`）。对照组证明它确实会杀
   普通 detached 子进程；实验组用屏障：宿主退出后 worker 必须还停在模型调用里、进程活着，放行后才跑完。
