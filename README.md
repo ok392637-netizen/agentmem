@@ -407,8 +407,8 @@ memo ui                 # starts a local server on 127.0.0.1:7777 and opens it i
 memo ui --port 8800 --no-open
 ```
 
-Five pages on the left: **Memories / Handoffs / Pending / Online / Edit history**. You can view and change things: create, edit and forget memories (all undoable), approve / reject pending candidates by hand, and look up a file's edit history.
-The interface is in English by default; switch to Chinese at the bottom of the sidebar (the choice is remembered in this browser — only the language is stored, never the token).
+Five pages on the left: **Memories / Handoffs / Review / Active agents / File history**. You can view and change things: create, edit and forget memories (all undoable), approve / reject pending candidates by hand, and look up a file's edit history.
+The interface is in English by default; switch to Chinese from the Language menu in the sidebar (the choice is remembered in this browser — only the language is stored, never the token).
 It is another face of the CLI, not a separate implementation: reads and writes go through the same code, the same log and the same lock as the CLI. Design: [docs/design-ui.md](docs/design-ui.md) (in Chinese).
 
 | | How | Why |
