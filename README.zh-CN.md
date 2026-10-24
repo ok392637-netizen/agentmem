@@ -70,6 +70,7 @@ memo who                         # 谁在线、在哪个目录，撞车提醒
 memo reindex                     # 索引坏了不用诊断，删掉重建
 memo history src/app.ts --diff   # 这个文件被哪个 agent、什么时候、在什么上下文里改过（见下文）
 memo recall --facts              # 这个仓库最近的交接点：已做 / 没做完 / 下一步（见下文）
+memo flywheel --report           # 注入尝试与确认的诊断统计（只做诊断，不是效果指标）
 memo ui                          # 本机网页界面：看 / 搜 / 改记忆、审候选、看交接点和修改历史（见下文）
 ```
 
