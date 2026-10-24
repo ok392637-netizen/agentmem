@@ -19,12 +19,16 @@
 //
 // 3) **任何异常都静默退出 0。** 这个 hook 挡在用户和模型之间，
 //    它出错绝不能影响用户提问 —— 宁可不注入，不可挡路。
+//
+// 4) **飞轮 P0 只旁观。** 真的注入经验记忆后，同步追加 inject_attempt；信号写不了就记 auto.log，
+//    不读信号、不建索引、不等别的进程，也不改注入内容和输出形状。
 // ============================================================================
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { appendRecord } from '../lib/jsonl.mjs';
 
 const ROOT = process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const MARK_DIR = path.join(ROOT, 'recalled');
@@ -62,8 +66,43 @@ const MARK_TTL_MS = 7 * 24 * 3600 * 1000;
 const BUDGET_MS = Number(process.env.AGENTMEM_HOOK_BUDGET_MS) > 0 ? Number(process.env.AGENTMEM_HOOK_BUDGET_MS) : 8000;
 const T0 = Date.now();
 const left = () => Math.max(0, BUDGET_MS - (Date.now() - T0));
+// 信号只放 id、数字、ISO 时间和枚举值。会话 id 和记忆 id 都按这个格式再验一遍，
+// 宁可这次不记信号，也不把带路径或自由文本的宿主字段写进本机私有数据里。
+const SIGNAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,39}$/;
 
 const quit = () => process.exit(0);   // 永远 0：见文件头第 3 条
+
+// 追加本轮真正注入的经验记忆的尝试记录。
+//
+// 为什么放在输出之前、且同步写：宿主只认这一条 stdout；写完之后进程可能立刻退出，
+// 异步队列没有机会落盘。为什么失败只记 auto.log 不抛：hook 挡在用户提问前面，
+// 磁盘满、目录被占都不能变成一次拦路错误。返回空，调用方不需要凭它改输出。
+function recordInjectAttempts(rows) {
+  const session = String(sid || '').trim();
+  if (!SIGNAL_ID_RE.test(AGENT)) throw new Error('agent 名不能安全地用作信号文件名');
+  if (!SIGNAL_ID_RE.test(session)) throw new Error('会话 id 不是安全的信号 id');
+  const checked = rows.map((row) => {
+    const memory = String(row.id || '');
+    if (!SIGNAL_ID_RE.test(memory)) throw new Error('记忆 id 不是安全的信号 id');
+    if (typeof row.rr !== 'number' || !Number.isFinite(row.rr)) throw new Error('精排分不是有限数字');
+    return { memory, rr: row.rr };
+  });
+  const file = path.join(ROOT, 'signals', `${AGENT}.jsonl`);
+  // 同一批共用同一个 ts：scribe 靠它认出「这一次注入」的两条，不会把相邻两次混成一批。
+  const ts = new Date().toISOString();
+  checked.forEach((row, i) => {
+    appendRecord(file, { kind: 'inject_attempt', session, memory: row.memory, rr: row.rr, rank: i + 1, ts });
+  });
+}
+
+// 写信号失败只留一行原因，内容不含提问、记忆正文或任何宿主自由文本。
+function logSignalFailure(where, error) {
+  try {
+    const reason = String((error && (error.code || error.message)) || error).replace(/\s+/g, ' ').slice(0, 200);
+    fs.appendFileSync(path.join(ROOT, 'auto.log'),
+      `[${new Date().toISOString()}] ${where}：写 inject_attempt 失败（${reason}）\n`, 'utf8');
+  } catch { /* auto.log 也写不了就只能放弃诊断 */ }
+}
 
 // 身份：hooks.json 里只能写命令字符串、没法设环境变量，所以走参数。
 // 没有默认值这条纪律在这里依然成立 —— 但 recall 是只读的，记错身份不会污染归属，
@@ -256,6 +295,12 @@ try {
     handoffs.length ? `【最近进展 —— 这个仓库最近的交接点，来自会话记录的说法，未必是最新状态】\n${hbody}\n`
       + '（更多用 `memo recall --facts`；改动细节用 `memo history <文件>`。）' : '',
   ].filter(Boolean).join('\n\n');
+
+  // 只有经验记忆真的进入 text 才记尝试；只附交接点不属于飞轮观察对象。
+  // 这一步在任何 stdout 之前，但异常在这里被吃掉，后面的输出与没有信号目录时逐字节相同。
+  if (rows.length) {
+    try { recordInjectAttempts(rows); } catch (e) { logSignalFailure('recall-hook', e); }
+  }
 
   // **不同 agent 的注入契约不一样，形状给错就静默无效。**
   // claude：hookSpecificOutput.additionalContext

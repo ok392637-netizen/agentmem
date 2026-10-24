@@ -70,6 +70,7 @@ memo who                         # who is online and where; collision warnings
 memo reindex                     # index broken? no need to diagnose — delete and rebuild
 memo history src/app.ts --diff   # which agent changed this file, when, in what context (see below)
 memo recall --facts              # this repo's latest handoffs: done / unfinished / next (see below)
+memo flywheel --report           # injection attempts vs confirmations (diagnostic only, not an effectiveness metric)
 memo ui                          # local web UI: browse / search / edit memories, review candidates, handoffs and edit history (see below)
 ```
 

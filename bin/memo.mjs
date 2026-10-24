@@ -1,6 +1,14 @@
 #!/usr/bin/env node
+// ============================================================================
+// memo CLI 入口：解析子命令和身份，把实际工作交给 lib/。
+//
+// 谁调用它：用户、recall hook、auto worker 和验收脚本；它调用 lib/memo（记忆与检索）、
+// lib/scribe（自动记忆）、lib/chain（修改历史）和 lib/handoff（交接点）。
+// 核心数据流：argv -> 身份校验 -> ensureDirs/presence -> 对应 cmd*；
+// flywheel 只读 signals/*.jsonl，不经过索引，也不写任何状态。
+// ============================================================================
 import fs from 'node:fs';
-import { ROOT, ensureDirs, touchPresence, cmdAdd, cmdForget, cmdRecall, cmdWho, cmdReindex, SCRIBE_CTX } from '../lib/memo.mjs';
+import { ROOT, ensureDirs, touchPresence, cmdAdd, cmdForget, cmdRecall, cmdWho, cmdReindex, cmdFlywheel, SCRIBE_CTX } from '../lib/memo.mjs';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
 import { cmdHistoryScan, cmdHistoryQuery, cmdHistoryProbe, cmdHistoryRedact } from '../lib/chain.mjs';
 import { cmdHandoff, nextDue } from '../lib/handoff.mjs';
@@ -64,6 +72,7 @@ async function main() {
       '  memo handoff --scan | --now                   给停下来的会话写交接点（--now 不等两小时）',
       '  memo recall --facts [--repo 路径] [--by agent] [--since 日期] [--limit N]',
       '                                               这个仓库最近的交接点：已做 / 没做完 / 下一步（默认当前目录所在仓库）',
+      '  memo flywheel --report [--json]              注入尝试/确认的诊断统计（只做诊断，不是效果指标）',
       '',
       '  身份来自环境变量 AGENTMEM_AGENT，或 --agent <名字>。没有默认值。',
       `  数据在 ${ROOT}`,
@@ -87,6 +96,9 @@ async function main() {
     case 'who': return cmdWho(agent);
     case 'forget': return cmdForget(agent, args);
     case 'reindex': return await cmdReindex();
+    case 'flywheel':
+      if (!args.report) return die('flywheel 需要 --report。');
+      return cmdFlywheel(args);
     // scribe/review 只用到这几样，单独传进去而不是反过来 import：
     // lib 不依赖 bin，就不会有循环引用。
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
@@ -104,7 +116,7 @@ async function main() {
       if (args.probe) return cmdHistoryProbe(ROOT);
       if (typeof args.redact === 'string') return await cmdHistoryRedact(ROOT, args.redact);
       return cmdHistoryQuery(ROOT, args);
-    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history / handoff`);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history / handoff / flywheel`);
   }
 }
 
