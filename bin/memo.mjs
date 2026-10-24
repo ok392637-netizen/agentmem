@@ -87,6 +87,12 @@ async function main() {
   }
 
   const agent = resolveAgent(args);
+  // 报告是只读命令：必须在 ensureDirs / touchPresence 之前分派，
+  // 否则跑一次统计就会创建目录、刷新在线状态，污染它声称只观察的数据。
+  if (cmd === 'flywheel') {
+    if (!args.report) return die('flywheel 需要 --report。');
+    return cmdFlywheel(args);
+  }
   ensureDirs();
   touchPresence(agent, typeof args.task === 'string' ? args.task : '');
 
@@ -96,9 +102,6 @@ async function main() {
     case 'who': return cmdWho(agent);
     case 'forget': return cmdForget(agent, args);
     case 'reindex': return await cmdReindex();
-    case 'flywheel':
-      if (!args.report) return die('flywheel 需要 --report。');
-      return cmdFlywheel(args);
     // scribe/review 只用到这几样，单独传进去而不是反过来 import：
     // lib 不依赖 bin，就不会有循环引用。
     case 'scribe': return await cmdScribe(SCRIBE_CTX, args);
