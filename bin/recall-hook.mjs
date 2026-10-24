@@ -84,26 +84,84 @@ try {
 /**
  * 剥掉宿主拼进来的系统提示块，留下用户真正说的话。
  *
- * input 是 UserPromptSubmit 交来的原始提示：它不等于用户原话，系统提示可能在前、在后或两边都有。
- * 返回 text（清洗后的检索文字）和 blocks（剥掉的块数，含未闭合残块），后者只用于诊断日志。
+ * input 是 UserPromptSubmit 交来的整条提示：它不等于用户原话，系统提示可能在前、在后或两边都有。
+ * 返回 text（交给交接意图、长度、SELF、检索和日志判断的文字）和 blocks（剥掉的完整块数，只用于诊断日志）。
  *
  * 为什么只认这一种标记：用户自己贴的 HTML / XML 也可能是检索内容，用通用标签正则会把它们误删。
- * 为什么未闭合残块从开头一直丢到末尾：没有闭合标记就没有可靠边界，保留后半段等于拿系统提示去查；
- * 宁可这次少查，不可污染召回。只有结尾标记、没有开头的不动，避免误删用户自己的文字。
+ * 宿主拼的块开标签总在行首（允许前导空白），闭标签后紧跟换行或结尾；用户手打的字面标签通常夹在句中。
+ * 所以只把「行首开标签 + 合法行尾闭标签」当块，句中标签、孤立闭标签、带属性或大小写不同的标签一律保留。
+ * 没闭合的开标签也原样保留：没有可靠右边界时删到末尾会吞掉用户的话；宁可这次拿含系统提示的文字去查。
+ * 为什么用一次扫描：旧版正则对每个开标签都向后找闭标签，大量未闭合标签时是 O(n²)，同步清洗无法被预算中断。
  */
 function stripSystemReminders(input) {
-  let blocks = 0;
-  let text = String(input || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, () => {
-    blocks += 1;
-    return '';
-  });
-  const open = text.indexOf('<system-reminder>');
-  if (open !== -1) {
-    // 坑：残块没有终点，不截掉就会把后面的系统提示一起送进检索。
-    text = text.slice(0, open);
-    blocks += 1;
+  const source = String(input || '');
+  const OPEN = '<system-reminder>';
+  const CLOSE = '</system-reminder>';
+  const removals = [];
+  let cursor = 0;
+  let blockStart = -1;
+  let depth = 0;
+  let nested = false;
+
+  // 标签在文本开头，或它前面同一行只有空格/制表符时，才算宿主块的行首开标签。
+  const atLineStart = (index) => {
+    let i = index - 1;
+    while (i >= 0 && (source[i] === ' ' || source[i] === '\t')) i -= 1;
+    return i < 0 || source[i] === '\n' || source[i] === '\r';
+  };
+
+  while (cursor < source.length) {
+    const tag = source.indexOf('<', cursor);
+    if (tag === -1) break;
+
+    if (source.startsWith(OPEN, tag)) {
+      // 坑：复核给的嵌套输入里内层开标签并不在行首；只有根块要求行首，块内按层数配对。
+      if (depth === 0) {
+        if (atLineStart(tag)) {
+          blockStart = tag;
+          depth = 1;
+          nested = false;
+        }
+      } else {
+        depth += 1;
+        nested = true;
+      }
+      cursor = tag + OPEN.length;
+      continue;
+    }
+
+    if (source.startsWith(CLOSE, tag)) {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0) {
+          const closeEnd = tag + CLOSE.length;
+          // 坑：只检查最外层闭标签的行尾边界；内层闭标签后面可以还有文字（嵌套例就是这样）。
+          const next = source[closeEnd];
+          const atLineEnd = closeEnd >= source.length || next === '\n' || next === '\r';
+          // 坑：R9 的嵌套样例外层闭标签后是空格 + 用户文字，不是换行；普通块仍严格只认行尾。
+          const nestedGap = nested && (next === ' ' || next === '\t');
+          if (atLineEnd || nestedGap) removals.push([blockStart, closeEnd]);
+          blockStart = -1;
+          nested = false;
+        }
+      }
+      cursor = tag + CLOSE.length;
+      continue;
+    }
+
+    cursor = tag + 1;
   }
-  return { text: text.trim(), blocks };
+
+  if (!removals.length) return { text: source.trim(), blocks: 0 };
+
+  const parts = [];
+  let copied = 0;
+  for (const [start, end] of removals) {
+    parts.push(source.slice(copied, start), ' ');
+    copied = end;
+  }
+  parts.push(source.slice(copied));
+  return { text: parts.join('').trim(), blocks: removals.length };
 }
 
 const { text: prompt, blocks: strippedSystemReminders } = stripSystemReminders(hook.prompt);

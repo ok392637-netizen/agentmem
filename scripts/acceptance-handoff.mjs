@@ -69,10 +69,34 @@ const memo = (args, extra = {}) => {
   const r = spawnSync(process.execPath, [CLI, ...args], { env: { ...ENV, ...extra }, encoding: 'utf8', cwd: REPO });
   return { out: String(r.stdout), err: String(r.stderr), code: r.status };
 };
-const hook = (input) => {
-  const r = spawnSync(process.execPath, [HOOK], { env: ENV, input: JSON.stringify(input), encoding: 'utf8', cwd: REPO });
+// 直接截获 hook 传给 memo recall 的参数：只看 recall.log 不能证明用户的字面标签真的进了检索。
+// 预加载脚本对 hook 和它拉起的 CLI 都生效，所以按 argv 认准 memo.mjs recall，排除 --facts 那一路。
+const QUERY_LOG = path.join(HOME, 'queries.jsonl');
+const QUERY_HOOK = path.join(HOME, 'capture-query.cjs');
+fs.writeFileSync(QUERY_HOOK, [
+  "const fs = require('node:fs');",
+  'const a = process.argv;',
+  "if (a[1] && a[1].endsWith('memo.mjs') && a[2] === 'recall' && !a.includes('--facts')) {",
+  "  fs.appendFileSync(process.env.AGENTMEM_QUERY_LOG, JSON.stringify(a.slice(2)) + String.fromCharCode(10), 'utf8');",
+  '}',
+].join('\n'), 'utf8');
+const HOOK_ENV = {
+  ...ENV,
+  AGENTMEM_QUERY_LOG: QUERY_LOG,
+  NODE_OPTIONS: [process.env.NODE_OPTIONS, `--require=${QUERY_HOOK.replace(/\\/g, '/')}`].filter(Boolean).join(' '),
+};
+// 跑真实 hook 子进程；input 是宿主交给 UserPromptSubmit 的整条 payload，extra 只给个别用例补环境。
+// 返回 stdout 原文。查询参数由上面的预加载脚本截获，测试不改生产 hook 的检索入口。
+const hook = (input, extra = {}) => {
+  const r = spawnSync(process.execPath, [HOOK], { env: { ...HOOK_ENV, ...extra }, input: JSON.stringify(input), encoding: 'utf8', cwd: REPO });
   return String(r.stdout);
 };
+// 每条记录是 memo.mjs 的 argv.slice(2)，[1] 才是真正传给检索的查询词。
+const queries = () => { try { return fs.readFileSync(QUERY_LOG, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+// 清掉上一个用例截获的查询，避免把旧调用算进当前断言。
+const resetQueries = () => fs.rmSync(QUERY_LOG, { force: true });
+// 取最近一次查询；本次没有发起召回时返回空串。
+const lastQuery = () => { const q = queries(); return q.length ? q[q.length - 1][1] : ''; };
 const calls = () => { try { return fs.readFileSync(CALLS, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
 const reset = () => fs.rmSync(CALLS, { force: true });
 const pend = () => { try { return fs.readdirSync(path.join(HOME, 'pending')).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(HOME, 'pending', f), 'utf8'))); } catch { return []; } };
@@ -566,6 +590,9 @@ ok('H30 每轮只能做一条、积压 7 条：每轮都有进展，计时器一
 // ---- R1–R6 hook 输入里的系统提示块：先剥掉，再做交接意图 / 长度 / SELF / 检索 / 日志判断
 const RECALL_LOG = path.join(HOME, 'recall.log');
 const recalled = (sid) => path.join(HOME, 'recalled', `${sid}.txt`);
+// 拼出本会话的交接点标记路径；sid 是宿主会话 id，和 hook 里 claim('handoff-') 的落盘规则一致。
+// 返回路径。交接点标记与经验召回标记同在 recalled/，R2 要两边都不存在。
+const handoffMark = (sid) => path.join(HOME, 'recalled', `handoff-${sid.replace(/[^\w-]/g, '_')}.txt`);
 const logLines = () => { try { return fs.readFileSync(RECALL_LOG, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
 const QA = 'synthetic-memory-alpha-quartz-scheduler';
 const QB = 'synthetic-memory-beta-coral-report-export';
@@ -581,14 +608,19 @@ const r1 = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QU
 ok('R1 系统提示块在前：检索只用用户那句，注入石英调度器那条，不注入珊瑚报表那条',
   r1.includes(QA) && !r1.includes(QB), `注入石英=${r1.includes(QA)}；注入珊瑚=${r1.includes(QB)}`);
 
+resetQueries();
 const r2a = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r2-only', cwd: PROJ });
 const markOnly = fs.existsSync(recalled('hook-r2-only'));
-const r2b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder> 好的`, session_id: 'hook-r2-short', cwd: PROJ });
+const handoffOnly = fs.existsSync(handoffMark('hook-r2-only'));
+const r2b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n好的`, session_id: 'hook-r2-short', cwd: PROJ });
 const markShort = fs.existsSync(recalled('hook-r2-short'));
+const handoffShort = fs.existsSync(handoffMark('hook-r2-short'));
 const r2c = hook({ prompt: QUARTZ_Q, session_id: 'hook-r2-only', cwd: PROJ });
-ok('R2 只有系统提示块 / 系统提示加不足 12 字：不注入、不占名额；同一会话下一句正常提问照常召回',
-  !markOnly && !markShort && r2c.includes(QA) && fs.existsSync(recalled('hook-r2-only')),
-  `只有提示时标记=${markOnly}；提示加短句时标记=${markShort}；随后正常提问注入=${r2c.includes(QA)}`);
+const r2queries = queries();
+ok('R2 只有系统提示块 / 系统提示加不足 12 字：hook 输出为空、经验与交接标记都不存在；同一会话下一句正常提问照常召回',
+  r2a.trim() === '' && r2b.trim() === '' && !markOnly && !markShort && !handoffOnly && !handoffShort
+  && r2c.includes(QA) && fs.existsSync(recalled('hook-r2-only')) && r2queries.length === 1 && r2queries[0][1] === QUARTZ_Q,
+  `输出为空=${r2a.trim() === ''}/${r2b.trim() === ''}；经验标记=${markOnly}/${markShort}；交接标记=${handoffOnly}/${handoffShort}；随后查询=${JSON.stringify(r2queries.map((q) => q[1]))}`);
 
 const synthFact = {
   id: 'synthetic-fact-r3', kind: 'handoff', ts: new Date().toISOString(), agent: 'synthetic', session: 'synthetic-session-r3',
@@ -602,27 +634,102 @@ ok('R3 系统提示里的交接词不算意图；用户自己说继续才附交�
   !/【最近进展/.test(r3a) && /【最近进展/.test(r3b) && r3b.includes(synthFact.done),
   `无意图附交接点=${/【最近进展/.test(r3a)}；用户说继续附交接点=${/【最近进展/.test(r3b)}`);
 
+resetQueries();
 const beforeR4 = logLines().length;
 const r4prompt = 'What time does <div>the quartz scheduler enter its maintenance window</div> every night?';
 const r4 = hook({ prompt: r4prompt, session_id: 'hook-r4', cwd: PROJ });
 const r4log = logLines().slice(beforeR4).join('\n');
-ok('R4 用户自己的 <div> 原样保留并参与检索',
-  r4.includes(QA) && r4log.includes('<div>the quartz scheduler enter its'),
-  `注入石英=${r4.includes(QA)}；日志保留 <div>=${r4log.includes('<div>the quartz scheduler enter its')}`);
+const r4query = lastQuery();
+ok('R4 用户自己的 <div> 原样保留并作为查询参数参与检索',
+  r4.includes(QA) && r4log.includes('<div>the quartz scheduler enter its') && r4query === r4prompt,
+  `注入石英=${r4.includes(QA)}；日志保留 <div>=${r4log.includes('<div>the quartz scheduler enter its')}；查询=${JSON.stringify(r4query)}`);
 
+const R5_TAIL = 'When does the quartz scheduler maintenance window start?';
+resetQueries();
 const beforeR5 = logLines().length;
-const r5a = hook({ prompt: `${QUARTZ_Q} <system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r5-after', cwd: PROJ });
-const r5b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QUARTZ_Q}\n<system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r5-both', cwd: PROJ });
+const r5a = hook({ prompt: `${QUARTZ_Q}\n<system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r5-after', cwd: PROJ });
+const r5aQuery = lastQuery();
+resetQueries();
+const r5b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QUARTZ_Q}\n<system-reminder>${CORAL_SYS}</system-reminder>\n${R5_TAIL}`, session_id: 'hook-r5-both', cwd: PROJ });
+const r5bQuery = lastQuery();
 const r5log = logLines().slice(beforeR5);
-ok('R5 系统提示块在用户那句后面、以及前后各一个：都能去掉',
-  r5a.includes(QA) && !r5a.includes(QB) && r5b.includes(QA) && !r5b.includes(QB) && r5log.length === 2,
-  `后置：石英=${r5a.includes(QA)} 珊瑚=${r5a.includes(QB)}；前后夹：石英=${r5b.includes(QA)} 珊瑚=${r5b.includes(QB)}；日志 ${r5log.length} 行`);
+ok('R5 系统提示块在用户那句后面、以及前后各一个且第二块后还有用户文字：都能去掉，后面的文字保留并参与检索',
+  r5a.includes(QA) && !r5a.includes(QB) && r5b.includes(QA) && !r5b.includes(QB)
+  && r5aQuery === QUARTZ_Q && r5bQuery.includes(QUARTZ_Q) && r5bQuery.includes(R5_TAIL)
+  && !r5bQuery.includes(SYSTEM_START) && !r5bQuery.includes('<system-reminder>') && r5log.length === 2,
+  `后置：石英=${r5a.includes(QA)} 珊瑚=${r5a.includes(QB)}；前后夹：石英=${r5b.includes(QA)} 珊瑚=${r5b.includes(QB)}；查询=${JSON.stringify(r5bQuery)}；日志 ${r5log.length} 行`);
 
 const r6counts = r5log.map((l) => Number((l.match(/sysBlocks=(\d+)/) || [])[1]));
 ok('R6 recall.log 只记清洗后的用户文字，并记出去掉几个系统提示块',
   r5log.length === 2 && r5log.every((l) => !l.includes(SYSTEM_START) && !l.includes('<system-reminder>') && l.includes(USER_LOG_TEXT))
   && r6counts[0] === 1 && r6counts[1] === 2,
   `块数=${JSON.stringify(r6counts)}；日志含系统提示文字=${r5log.some((l) => l.includes(SYSTEM_START))}；行数=${r5log.length}`);
+
+// ---- R7–R11 字面标签 / 嵌套 / 未闭合 / 多块夹文字
+const R7 = 'What does <system-reminder> mean in this quartz scheduler parser?';
+resetQueries();
+const r7 = hook({ prompt: R7, session_id: 'hook-r7', cwd: PROJ });
+const r7query = lastQuery();
+ok('R7 句中的字面开标签原样参与检索，照常发起召回',
+  r7query === R7 && queries().length === 1,
+  `注入石英=${r7.includes(QA)}；查询=${JSON.stringify(r7query)}`);
+
+const R8 = 'Explain <system-reminder>quartz scheduler</system-reminder> parsing rules';
+resetQueries();
+const r8 = hook({ prompt: R8, session_id: 'hook-r8', cwd: PROJ });
+const r8query = lastQuery();
+ok('R8 句中的成对字面标签原样参与检索',
+  r8query === R8 && queries().length === 1,
+  `注入石英=${r8.includes(QA)}；查询=${JSON.stringify(r8query)}`);
+
+const R9 = '<system-reminder>outer <system-reminder>inner</system-reminder> Continue coral report</system-reminder> quartz scheduler window';
+resetQueries();
+const r9 = hook({ prompt: R9, session_id: 'hook-r9', cwd: PROJ });
+const r9query = lastQuery();
+ok('R9 行首外层开标签的嵌套块整块删干净，只剩用户文字，不附交接点',
+  r9.includes(QA) && r9query === 'quartz scheduler window' && !/【最近进展/.test(r9) && !fs.existsSync(handoffMark('hook-r9')),
+  `注入石英=${r9.includes(QA)}；查询=${JSON.stringify(r9query)}；附交接点=${/【最近进展/.test(r9)}`);
+
+const R10 = '<system-reminder>\nWhat time does the quartz scheduler maintenance window start?';
+resetQueries();
+const r10 = hook({ prompt: R10, session_id: 'hook-r10', cwd: PROJ });
+const r10query = lastQuery();
+ok('R10 行首但没闭合的开标签原样保留，照常检索',
+  r10.includes(QA) && r10query === R10,
+  `注入石英=${r10.includes(QA)}；查询=${JSON.stringify(r10query)}`);
+
+const R11 = 'quartz\n<system-reminder>synthetic system prompt</system-reminder>\nscheduler';
+resetQueries();
+const r11 = hook({ prompt: R11, session_id: 'hook-r11', cwd: PROJ });
+const r11query = lastQuery();
+ok('R11 块夹在两段用户文字之间：检索词里两个词之间有空白，且不带系统提示',
+  /quartz\s+scheduler/.test(r11query) && !r11query.includes('<system-reminder>'),
+  `查询=${JSON.stringify(r11query)}`);
+
+// ---- R12 性能闸：直接编译当前文件里的清洗函数，避开导入 hook 时读 stdin 的副作用。
+// 两百万字符分别覆盖「大量未闭合的开标签」和「大量完整块」；只计清洗调用本身。
+const hookSource = fs.readFileSync(HOOK, 'utf8');
+const stripMatch = hookSource.match(/function stripSystemReminders\(input\) \{[\s\S]*?\n\}/);
+let stripForTiming = null;
+try { if (stripMatch) stripForTiming = new Function(`${stripMatch[0]}; return stripSystemReminders;`)(); } catch { /* 下面按失败报 */ }
+const perfInput = (unit, size = 2_000_000) => unit.repeat(Math.ceil(size / unit.length)).slice(0, size);
+const orphanInput = perfInput('<system-reminder> orphan line without a close\n');
+const completeInput = perfInput('quartz\n<system-reminder>synthetic system prompt line\n</system-reminder>\nscheduler\n');
+let orphanMs = Infinity;
+let completeMs = Infinity;
+try {
+  if (stripForTiming) {
+    let t = performance.now();
+    stripForTiming(orphanInput);
+    orphanMs = performance.now() - t;
+    t = performance.now();
+    stripForTiming(completeInput);
+    completeMs = performance.now() - t;
+  }
+} catch { /* 失败时间保留 Infinity */ }
+ok('R12 两百万字符的未闭合开标签与大量完整块：清洗函数各自 < 200ms',
+  orphanMs < 200 && completeMs < 200,
+  `未闭合 ${orphanMs.toFixed(1)}ms；完整块 ${completeMs.toFixed(1)}ms；函数可加载=${Boolean(stripForTiming)}`);
 
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (results.every((r) => r.pass)) fs.rmSync(HOME, { recursive: true, force: true });
