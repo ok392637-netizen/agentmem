@@ -563,6 +563,67 @@ const done30 = factsOf('claude').filter((r) => /^HS1[1-7]$/.test(r.session)).len
 ok('H30 每轮只能做一条、积压 7 条：每轮都有进展，计时器一直做完，不在第 6 轮放弃', done30 === 7 && !/连续 6 次跑完没有进展/.test(autoLog()) && t30.code === 0,
   `facts ${done30}/7；计时器 ${t30.ms}ms`);
 
+// ---- R1–R6 hook 输入里的系统提示块：先剥掉，再做交接意图 / 长度 / SELF / 检索 / 日志判断
+const RECALL_LOG = path.join(HOME, 'recall.log');
+const recalled = (sid) => path.join(HOME, 'recalled', `${sid}.txt`);
+const logLines = () => { try { return fs.readFileSync(RECALL_LOG, 'utf8').split('\n').filter(Boolean); } catch { return []; } };
+const QA = 'synthetic-memory-alpha-quartz-scheduler';
+const QB = 'synthetic-memory-beta-coral-report-export';
+const QUARTZ_Q = 'What time does the quartz scheduler maintenance window start?';
+const USER_LOG_TEXT = 'What time does the quartz scheduler maintenance window';
+const CORAL_SYS = 'Continue resume coral report tab-separated export column order id name quantity. '
+  + 'The coral report exports tab-separated columns in a fixed order: id, name, quantity. Coral report export format must not change.';
+const SYSTEM_START = 'Continue resume coral report';
+memo(['add', '--title', QA, '--text', 'The quartz scheduler enters its maintenance window at 02:00 every night and pauses new jobs.']);
+memo(['add', '--title', QB, '--text', 'The coral report exports tab-separated columns in a fixed order: id, name, quantity.']);
+
+const r1 = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QUARTZ_Q}`, session_id: 'hook-r1', cwd: PROJ });
+ok('R1 系统提示块在前：检索只用用户那句，注入石英调度器那条，不注入珊瑚报表那条',
+  r1.includes(QA) && !r1.includes(QB), `注入石英=${r1.includes(QA)}；注入珊瑚=${r1.includes(QB)}`);
+
+const r2a = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r2-only', cwd: PROJ });
+const markOnly = fs.existsSync(recalled('hook-r2-only'));
+const r2b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder> 好的`, session_id: 'hook-r2-short', cwd: PROJ });
+const markShort = fs.existsSync(recalled('hook-r2-short'));
+const r2c = hook({ prompt: QUARTZ_Q, session_id: 'hook-r2-only', cwd: PROJ });
+ok('R2 只有系统提示块 / 系统提示加不足 12 字：不注入、不占名额；同一会话下一句正常提问照常召回',
+  !markOnly && !markShort && r2c.includes(QA) && fs.existsSync(recalled('hook-r2-only')),
+  `只有提示时标记=${markOnly}；提示加短句时标记=${markShort}；随后正常提问注入=${r2c.includes(QA)}`);
+
+const synthFact = {
+  id: 'synthetic-fact-r3', kind: 'handoff', ts: new Date().toISOString(), agent: 'synthetic', session: 'synthetic-session-r3',
+  repo: PROJ, cwd: PROJ, done: 'synthetic handoff: verify pine queue retry interval', open: '', next: '', files: [], quotes: [],
+};
+fs.mkdirSync(path.join(HOME, 'facts'), { recursive: true });
+fs.appendFileSync(path.join(HOME, 'facts', 'synthetic.jsonl'), `${JSON.stringify(synthFact)}\n`, 'utf8');
+const r3a = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QUARTZ_Q}`, session_id: 'hook-r3-no', cwd: PROJ });
+const r3b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder> 继续`, session_id: 'hook-r3-yes', cwd: PROJ });
+ok('R3 系统提示里的交接词不算意图；用户自己说继续才附交接点',
+  !/【最近进展/.test(r3a) && /【最近进展/.test(r3b) && r3b.includes(synthFact.done),
+  `无意图附交接点=${/【最近进展/.test(r3a)}；用户说继续附交接点=${/【最近进展/.test(r3b)}`);
+
+const beforeR4 = logLines().length;
+const r4prompt = 'What time does <div>the quartz scheduler enter its maintenance window</div> every night?';
+const r4 = hook({ prompt: r4prompt, session_id: 'hook-r4', cwd: PROJ });
+const r4log = logLines().slice(beforeR4).join('\n');
+ok('R4 用户自己的 <div> 原样保留并参与检索',
+  r4.includes(QA) && r4log.includes('<div>the quartz scheduler enter its'),
+  `注入石英=${r4.includes(QA)}；日志保留 <div>=${r4log.includes('<div>the quartz scheduler enter its')}`);
+
+const beforeR5 = logLines().length;
+const r5a = hook({ prompt: `${QUARTZ_Q} <system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r5-after', cwd: PROJ });
+const r5b = hook({ prompt: `<system-reminder>${CORAL_SYS}</system-reminder>\n${QUARTZ_Q}\n<system-reminder>${CORAL_SYS}</system-reminder>`, session_id: 'hook-r5-both', cwd: PROJ });
+const r5log = logLines().slice(beforeR5);
+ok('R5 系统提示块在用户那句后面、以及前后各一个：都能去掉',
+  r5a.includes(QA) && !r5a.includes(QB) && r5b.includes(QA) && !r5b.includes(QB) && r5log.length === 2,
+  `后置：石英=${r5a.includes(QA)} 珊瑚=${r5a.includes(QB)}；前后夹：石英=${r5b.includes(QA)} 珊瑚=${r5b.includes(QB)}；日志 ${r5log.length} 行`);
+
+const r6counts = r5log.map((l) => Number((l.match(/sysBlocks=(\d+)/) || [])[1]));
+ok('R6 recall.log 只记清洗后的用户文字，并记出去掉几个系统提示块',
+  r5log.length === 2 && r5log.every((l) => !l.includes(SYSTEM_START) && !l.includes('<system-reminder>') && l.includes(USER_LOG_TEXT))
+  && r6counts[0] === 1 && r6counts[1] === 2,
+  `块数=${JSON.stringify(r6counts)}；日志含系统提示文字=${r5log.some((l) => l.includes(SYSTEM_START))}；行数=${r5log.length}`);
+
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (results.every((r) => r.pass)) fs.rmSync(HOME, { recursive: true, force: true });
 else console.log(`测试数据目录（未删，可查看）：${HOME}`);

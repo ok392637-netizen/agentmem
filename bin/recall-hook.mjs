@@ -2,7 +2,7 @@
 // ============================================================================
 // 自动唤起：挂 UserPromptSubmit，把相关记忆注入上下文。
 //
-// **「查询词从哪来」的答案是：用户的 prompt 本身。**
+// **「查询词从哪来」的答案是：用户真正说的那句话（系统提示块已先剥掉）。**
 // 之前卡在这里是因为只想到 SessionStart —— 那时确实不知道用户要干什么。
 // UserPromptSubmit 拿得到刚输入的那句话，它天然就是查询词。
 //
@@ -81,7 +81,32 @@ try {
   quit();   // 读不到/解析不了 hook 输入就当没这回事
 }
 
-const prompt = String(hook.prompt || '').trim();
+/**
+ * 剥掉宿主拼进来的系统提示块，留下用户真正说的话。
+ *
+ * input 是 UserPromptSubmit 交来的原始提示：它不等于用户原话，系统提示可能在前、在后或两边都有。
+ * 返回 text（清洗后的检索文字）和 blocks（剥掉的块数，含未闭合残块），后者只用于诊断日志。
+ *
+ * 为什么只认这一种标记：用户自己贴的 HTML / XML 也可能是检索内容，用通用标签正则会把它们误删。
+ * 为什么未闭合残块从开头一直丢到末尾：没有闭合标记就没有可靠边界，保留后半段等于拿系统提示去查；
+ * 宁可这次少查，不可污染召回。只有结尾标记、没有开头的不动，避免误删用户自己的文字。
+ */
+function stripSystemReminders(input) {
+  let blocks = 0;
+  let text = String(input || '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, () => {
+    blocks += 1;
+    return '';
+  });
+  const open = text.indexOf('<system-reminder>');
+  if (open !== -1) {
+    // 坑：残块没有终点，不截掉就会把后面的系统提示一起送进检索。
+    text = text.slice(0, open);
+    blocks += 1;
+  }
+  return { text: text.trim(), blocks };
+}
+
+const { text: prompt, blocks: strippedSystemReminders } = stripSystemReminders(hook.prompt);
 const sid = String(hook.session_id || hook.sessionId || '').trim();
 
 // 诊断日志：hook 到底有没有被调、被谁调、拿到了什么。
@@ -89,7 +114,7 @@ const sid = String(hook.session_id || hook.sessionId || '').trim();
 try {
   fs.mkdirSync(ROOT, { recursive: true });
   fs.appendFileSync(path.join(ROOT, 'recall.log'),
-    `${new Date().toISOString()}  sid=${sid || '(无)'}  len=${prompt.length}  ${prompt.slice(0, 60).replace(/\s+/g, ' ')}\n`, 'utf8');
+    `${new Date().toISOString()}  sid=${sid || '(无)'}  len=${prompt.length}  sysBlocks=${strippedSystemReminders}  ${prompt.slice(0, 60).replace(/\s+/g, ' ')}\n`, 'utf8');
 } catch { /* 日志写不了也不能挡路 */ }
 
 // 交接意图（docs/design-session-facts.md 第二稿）：提示里有这些词才附交接点。短提示也算 ——
