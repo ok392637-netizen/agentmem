@@ -19,6 +19,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { holdLock } from '../lib/oslock.mjs';
+import { applyModelKeys } from '../lib/model-keys.mjs';
 
 const argOf = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
 
@@ -34,6 +35,10 @@ delete process.env.AGENTMEM_LAUNCH_TOKEN;   // 不再往 scribe/review 的子进
 const ROOT = argOf('--home') || process.env.AGENTMEM_HOME || path.join(os.homedir(), '.agentmem');
 const CLI = path.join(import.meta.dirname, 'memo.mjs');
 const LOG = path.join(ROOT, 'auto.log');
+
+// 桌面端 hook 的环境继承自 Explorer：改过用户环境变量后，不重启 Explorer 就看不到新变量
+// （见 lib/model-keys.mjs）。这里补一次缺失的模型密钥；补到的会随 WMI 一起交给 worker。
+applyModelKeys(ROOT);
 
 // 身份走参数：hooks.json 只能写命令字符串，设不了环境变量。
 // scribe/review 的归属其实来自 scribes.json，这里只是满足 CLI 的「必须有身份」检查，

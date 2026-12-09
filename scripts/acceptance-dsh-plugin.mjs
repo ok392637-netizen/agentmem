@@ -38,10 +38,10 @@ function install() {
 
 // 加载装好的插件并调用处理函数；mode 决定捕获 hook 调用还是实际测试缺失脚本，hook 是环境覆盖路径。
 // 返回子进程观测值；旧安装器的默认目标仅供其他断言继续运行，D1 仍要求显式目标安装成功。
-function probe(mode, hook = '') {
+function probe(mode, hook = '', extra = {}) {
   const legacyDest = path.join(PROFILE, '.dsh', 'profiles', 'web', 'node_modules', 'agentmem-dsh-recall');
   const target = fs.existsSync(path.join(DEST, 'lib', 'index.js')) ? DEST : legacyDest;
-  const r = node([PROBE, path.join(target, 'lib', 'index.js'), mode], { AGENTMEM_RECALL_HOOK: hook });
+  const r = node([PROBE, path.join(target, 'lib', 'index.js'), mode], { AGENTMEM_RECALL_HOOK: hook, ...extra });
   assert.equal(r.status, 0, r.stderr || '插件探针未正常退出');
   return JSON.parse(r.stdout.trim());
 }
@@ -73,10 +73,12 @@ try {
   fs.writeFileSync(PROBE, `
 import assert from 'node:assert/strict';
 import cp from 'node:child_process';
+import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
+const mode = process.argv[3];
 let hook = null;
-if (process.argv[3] === 'capture') {
+if (mode === 'capture') {
   cp.execFileSync = (_exe, args) => {
     hook = args[0];
     return JSON.stringify({ hookSpecificOutput: { additionalContext: '合成召回结果' } });
@@ -85,17 +87,41 @@ if (process.argv[3] === 'capture') {
 }
 const plugin = await import(pathToFileURL(process.argv[2]).href);
 let handler;
-plugin.apply({ on(event, fn) { assert.equal(event, 'agent/pre-step'); handler = fn; } });
+let autoHandler;
+const events = [];
+plugin.apply({ on(event, fn) {
+  events.push(event);
+  if (event === 'agent/pre-step') handler = fn;
+  else if (event === 'agent/turn-stopping') autoHandler = fn;
+  else throw new Error('未预期事件 ' + event);
+} }, { agent: 'dsh', autoRecord: mode === 'auto' });
 let nextCalls = 0;
 const downstream = { kind: 'enter', messages: [] };
+if (mode === 'auto') {
+  // 子会话（delegationDepth>0）不能触发；顶层会话必须触发一次。
+  autoHandler({ agent: { session: { header: { delegationDepth: 1 } } } });
+  autoHandler({ agent: { session: { header: { delegationDepth: 0 } } } });
+  const marker = process.env.AGENTMEM_AUTO_MARKER;
+  const deadline = Date.now() + 5000;
+  while (!fs.existsSync(marker) && Date.now() < deadline) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+  }
+  const text = fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8') : '';
+  console.log(JSON.stringify({ hook, nextCalls, events, autoMarker: text }));
+  process.exit(0);
+}
 for (let i = 0; i < 2; i++) {
   const result = await handler({ agent: { session: { id: 'synthetic-' + i } },
     messages: [{ role: 'user', content: '合成测试问题：如何定位数据库锁的占用进程' }] },
     async () => { nextCalls++; return downstream; });
-  if (process.argv[3] === 'missing') assert.equal(result, downstream);
-  else assert.equal(result.messages.at(-1)?.content[0].text, '合成召回结果');
+  if (mode === 'missing') assert.equal(result, downstream);
+  else {
+    const injected = result.messages.at(-1);
+    assert.equal(injected?.content[0].text, '合成召回结果');
+    assert.deepEqual(injected?.source, { kind: 'agentmem-dsh-recall' });
+  }
 }
-console.log(JSON.stringify({ hook, nextCalls }));
+console.log(JSON.stringify({ hook, nextCalls, events }));
 `);
   install();
 
@@ -145,6 +171,38 @@ console.log(JSON.stringify({ hook, nextCalls }));
         if (content === null) assert.match(out, /不存在|缺失/);
       }
     }
+  });
+  check('D5 desktop profile 的 protocol 导出齐全时只检查、不重装', () => {
+    const repairProfile = path.join(TEMP, 'desktop profile');
+    const bridge = path.join(repairProfile, 'node_modules', '@deepseek-ai', 'dsh-hooks-claude-code');
+    const protocol = path.join(repairProfile, 'node_modules', '@deepseek-ai', 'dsh-hook-protocol');
+    fs.mkdirSync(bridge, { recursive: true });
+    fs.mkdirSync(path.join(protocol, 'lib'), { recursive: true });
+    fs.writeFileSync(path.join(bridge, 'package.json'), JSON.stringify({ version: '0.2.1' }), 'utf8');
+    fs.writeFileSync(path.join(protocol, 'package.json'), JSON.stringify({ version: '0.2.1' }), 'utf8');
+    const protocolLib = path.join(protocol, 'lib', 'index.js');
+    const source = 'export const selectHookGroups = 1;\nexport const appendHookInvoked = 1;\n'
+      + 'export const createDetachedRuns = 1;\nexport const runHook = 1;\n';
+    fs.writeFileSync(protocolLib, source, 'utf8');
+    const r = node([path.join(CLONE, 'scripts', 'ensure-dsh-hook-protocol.mjs'), '--profile', repairProfile]);
+    assert.equal(r.status, 0, r.stderr || 'protocol 检查脚本未正常退出');
+    assert.match(r.stdout, /导出齐全，无需处理/);
+    assert.equal(fs.readFileSync(protocolLib, 'utf8'), source, '无需处理时改写了 protocol');
+  });
+  check('D6 顶层 turn-stopping 启动 auto worker；子会话不触发', () => {
+    const bin = path.join(TEMP, 'fake bin');
+    const hookFile = path.join(bin, 'recall-hook.mjs');
+    const autoFile = path.join(bin, 'auto.mjs');
+    const marker = path.join(TEMP, 'auto-started.jsonl');
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(hookFile, '// synthetic hook\n', 'utf8');
+    fs.writeFileSync(autoFile, "import fs from 'node:fs';\n"
+      + "fs.appendFileSync(process.env.AGENTMEM_AUTO_MARKER, JSON.stringify(process.argv.slice(2)) + '\\n', 'utf8');\n", 'utf8');
+    const r = probe('auto', hookFile, { AGENTMEM_AUTO_MARKER: marker });
+    const calls = fs.readFileSync(marker, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    assert.ok(r.events.includes('agent/turn-stopping'), '没有注册 turn-stopping');
+    assert.equal(calls.length, 1, `应只启动一次，实际 ${calls.length} 次`);
+    assert.deepEqual(calls[0].slice(0, 5), ['--worker', '--agent', 'dsh', '--via', 'dsh-plugin']);
   });
 } finally {
   fs.rmSync(TEMP, { recursive: true, force: true });

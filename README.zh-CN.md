@@ -161,9 +161,16 @@ memo pending           # 看待审的 + 被驳回的
 - dsh：在仓库中运行 `node scripts/install-dsh-plugin.mjs`；安装器将该仓库的召回脚本路径写入插件副本，并只读检查 `~/.dsh/profiles/web/cordis.patch.yml` 的启用项（`insert: agentmem-dsh-recall`，或 `insert` 列表中的 `name: agentmem-dsh-recall`），缺失时提示手动添加。
   可用 `--dsh-home <dsh 根目录>` 或 `--dest <插件目录>` 改安装位置；环境变量 `AGENTMEM_RECALL_HOOK` 可优先指定召回脚本。
   ⚠️ 仓库移动后需重跑安装脚本或设置 `AGENTMEM_RECALL_HOOK`；找不到脚本时，插件在 `AGENTMEM_HOME`（默认 `~/.agentmem`）下的 `dsh-recall.log` 中每进程提示一次，dsh 照常继续。
+  DSH 升级后若 hooks 桥接解析到旧 protocol、Stop 自动记录没有注册，运行 `node scripts/ensure-dsh-hook-protocol.mjs`；它检查 desktop profile，只在必需导出缺失时安装匹配版本。修复后重启 DSH。
 
 模型配置在 `~/.agentmem/scribes.json`（第一次跑 `scribe` / `review` / `handoff` 时按 `lib/scribe.mjs` 里的 `DEFAULT_SCRIBES` 生成），**模型名一定会腐烂**所以外置在那里，不写死在代码里。
 每家只写 `runner`（用哪种方式叫模型）和 `model`，**命令行由 agentmem 生成**，配置里写不了命令：
+
+Windows 上已经运行的 Explorer 不会刷新环境块，从它启动的桌面端可能看不到刚改的用户环境变量。此时可选建 `~/.agentmem/model-keys.json`，只写 `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY` 及对应值作为兜底；已有的非空环境变量始终优先，文件不存在或读不到就忽略。创建后把文件权限限到当前用户：
+
+```powershell
+icacls "$env:USERPROFILE\.agentmem\model-keys.json" /inheritance:r /grant:r "${env:USERNAME}:(F)"
+```
 
 | runner | 怎么叫 | 为什么这样 |
 |---|---|---|

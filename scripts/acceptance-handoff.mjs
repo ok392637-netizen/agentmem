@@ -731,6 +731,19 @@ ok('R12 两百万字符的未闭合开标签与大量完整块：清洗函数各
   orphanMs < 200 && completeMs < 200,
   `未闭合 ${orphanMs.toFixed(1)}ms；完整块 ${completeMs.toFixed(1)}ms；函数可加载=${Boolean(stripForTiming)}`);
 
+// ---- R13 宿主粘贴整段历史：不能把超 Windows argv 上限的全文交给 memo recall。
+// 真实 hook + 参数捕获同时证明：进程确实发起了召回，查询词保留用户开头的问题和末尾补充。
+const R13_TAIL = 'Final user note: include the quartz scheduler maintenance window in the answer.';
+const r13head = `${QUARTZ_Q}\n${'F'.repeat(40000)}`;
+const r13prompt = `${r13head}\n${R13_TAIL}`;
+resetQueries();
+hook({ prompt: r13prompt, session_id: 'hook-r13-long-prompt', cwd: PROJ });
+const r13query = lastQuery();
+ok('R13 超长 prompt：召回正常执行；查询只取开头 1200 字与结尾 300 字，不传整段历史',
+  queries().length === 1 && r13query === `${r13prompt.slice(0, 1200)}\n…\n${r13prompt.slice(-300)}`
+  && r13query.length === 1503 && r13query.endsWith(R13_TAIL),
+  `发起召回=${queries().length === 1}；原始=${r13prompt.length} 字；查询=${r13query.length} 字；保留结尾=${r13query.endsWith(R13_TAIL)}`);
+
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (results.every((r) => r.pass)) fs.rmSync(HOME, { recursive: true, force: true });
 else console.log(`测试数据目录（未删，可查看）：${HOME}`);

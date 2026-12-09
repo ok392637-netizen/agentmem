@@ -504,6 +504,28 @@ const shaT = (s) => crypto.createHash('sha256').update(s).digest('hex');
     `posix：${qp.split('\n')[0]}；超长：${ql.trim()}；diff：${qd.split('\n').slice(0, 2).join(' | ')}`);
 }
 
+// ---- C22 DSH 0.2.x 新会话使用 v4 文件名；只收已核对过 schema 的 v3/v4，遇到未来版本不猜。
+{
+  const b = box('dsh-v4');
+  fs.mkdirSync(path.join(b.src.dsh, 'p', 'v4'), { recursive: true });
+  fs.writeFileSync(path.join(b.src.dsh, 'p', 'v4', 'session.v4.jsonl.zstd'), zst([
+    { type: 'session', version: 4, id: 'session-v4', createdAt: 1, cwd: R, isSeeded: false },
+    ev(0, 'user/message', { content: [{ type: 'text', text: '修改 v4 专属文件' }], source: { kind: 'user' } }),
+    ev(1, 'tool/call', { callId: 'v4-write', name: 'write', arguments: JSON.stringify({ file_path: `${R}\\v4-only.ts`, content: 'x' }) }),
+  ]));
+  fs.mkdirSync(path.join(b.src.dsh, 'p', 'future'), { recursive: true });
+  fs.writeFileSync(path.join(b.src.dsh, 'p', 'future', 'session.v5.jsonl.zstd'), zst([
+    { type: 'session', version: 5, id: 'session-v5', createdAt: 1, cwd: R, isSeeded: false },
+    ev(0, 'tool/call', { callId: 'v5-write', name: 'write', arguments: JSON.stringify({ file_path: `${R}\\v5-unknown.ts`, content: 'x' }) }),
+  ]));
+  b.run(['history', '--scan']);
+  const out = b.run(['history', `${R}\\v4-only.ts`]).out;
+  const future = b.run(['history', `${R}\\v5-unknown.ts`]).out;
+  ok('C22 DSH session.v4.jsonl.zstd 被扫描；未知 v5 不按旧 schema 猜解',
+    /v4-only\.ts/.test(out) && /\[dsh\]/.test(out) && !/没有记录/.test(out) && /没有记录/.test(future),
+    `v4：${out.trim().split('\n').slice(0, 2).join(' | ')}；v5：${future.trim()}`);
+}
+
 console.log(`\n=== ${results.filter((r) => r.pass).length}/${results.length} 通过 ===`);
 if (process.env.KEEP) console.log(T); else fs.rmSync(T, { recursive: true, force: true });
 process.exit(results.every((r) => r.pass) ? 0 : 1);

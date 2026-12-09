@@ -239,6 +239,16 @@ function stripSystemReminders(input) {
 const { text: prompt, blocks: strippedSystemReminders } = stripSystemReminders(hook.prompt);
 const sid = String(hook.session_id || hook.sessionId || '').trim();
 
+// 检索用的查询词和「判断用的全文」分开：宿主会把整段历史/文件粘进首条 prompt
+// （实测 DSH 299KB，2026-10-26 复现：116KB 的 prompt 让 hook 一行输出都没有、静默不注入）。
+// 原因有两个：Windows 单条命令行上限 32767 字符，整段当 argv 传 spawn 直接失败；
+// 嵌入模型和精排也都只看前 512 token，整段送进去等于用噪声当查询词。
+// 用户真正的问题在最前面，所以取开头 1200 字 + 结尾 300 字（结尾常是附件/补充说明）。
+const QUERY_MAX = 1500;
+const recallQuery = prompt.length <= QUERY_MAX
+  ? prompt
+  : `${prompt.slice(0, 1200)}\n…\n${prompt.slice(-300)}`;
+
 // 诊断日志：hook 到底有没有被调、被谁调、拿到了什么。
 // 没有这行就只能靠副作用反推「它是不是跑了」，实测为此绕了很久。
 try {
@@ -298,7 +308,7 @@ try {
   let rows = [];
   if (wantMemory && claim('')) {
     try {
-      const out = execFileSync(process.execPath, [CLI, 'recall', prompt, '--limit', '5', '--json'], {
+      const out = execFileSync(process.execPath, [CLI, 'recall', recallQuery, '--limit', '5', '--json'], {
         env: { ...process.env, AGENTMEM_AGENT: AGENT },
         encoding: 'utf8',
         timeout: Math.max(1, left() - 300),   // 用剩下的预算（见 BUDGET_MS）

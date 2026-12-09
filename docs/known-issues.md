@@ -28,6 +28,14 @@
 | llm-api 按字符认密钥时不分大小写 | 密钥恰好是普通单词时，同一个词的别的大小写也被抹 | 报错信息里多抹几个词 |
 | 非 BMP 字符的 `\u` 写法 | 密钥里有 emoji 这类字符时，`😀` 这种转义写法认不出（实际请求头不允许这类字符，发不出去） | 理论边界 |
 
+## DSH 接线（2026-10-26 复盘，三条都已在工作树修掉）
+
+| 问题 | 现象 | 影响 |
+|---|---|---|
+| hooks 桥接依赖版本不匹配 | 桌面 profile 装的 `@deepseek-ai/dsh-hooks-claude-code@0.2.1-rc.3` 依赖 `@deepseek-ai/dsh-hook-protocol` 的新导出（`selectHookGroups` 等），但共享 `profiles/node_modules` 里只有 web 那套的 `0.1.5-rc.2`。Node 按向上查找解析到旧版 → 插件 import 即抛错 → **Stop hook 静默不注册**，`auto.log` 里只有 codex 触发。已装 0.2.1 到 desktop profile 自己的 node_modules，并加 `scripts/ensure-dsh-hook-protocol.mjs` 做可重复修复 | 自动记录完全不跑，且没有任何报错 |
+| chain 只认 v3 会话文件 | `MATCH.dsh` 写死 `session.v3.jsonl.zstd`，而 DSH 0.2.x 起新会话写 `session.v4.jsonl.zstd`（实测 628 个 v3 + 51 个 v4）。事件 schema 没变，只是文件名变了 | 新会话在 `memo history` / 交接点扫描里全部漏掉 |
+| 召回把整段 prompt 当查询词 | 宿主会把整段历史粘进首条 prompt（实测 DSH 299KB、复现 116KB）。Windows 单条命令行上限 32767 字符，整段当 argv 传直接 spawn 失败，异常被 catch 吞掉 → 静默不注入；嵌入/精排模型也只读前 512 token | 长 prompt 的会话**一次都不会注入记忆**，日志只写「召回无命中」 |
+
 ## 记忆飞轮（P0 信号与确认）
 
 | 问题 | 现象 | 影响 |

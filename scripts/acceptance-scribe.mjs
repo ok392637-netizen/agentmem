@@ -1537,20 +1537,43 @@ for (const w of ['dsh', 'claude']) fs.rmSync(path.join(HOME, `proxyflag-${w}.txt
 fs.rmSync(PEND, { recursive: true, force: true });
 plantAs('v7e1', 'codex');
 plantAs('v7e2', 'dsh');
-runReview();                                        // 默认桩替换：dsh 那一家（deepseek runner）和 claude 都换成桩
+// 基线先移除宿主可能正好带有的 NODE_USE_ENV_PROXY；这里测的是 runner 是否自行添加，
+// 不是要求 agentmem 删掉用户显式配置的环境变量。
+const proxyEnv29 = { ...autoEnv };
+delete proxyEnv29.NODE_USE_ENV_PROXY;
+spawnSync(process.execPath, [CLI, 'review'], {
+  env: proxyEnv29, encoding: 'utf8', cwd: REPO, stdio: ['pipe', 'pipe', 'pipe'],
+});
 const flagDs = readOr(path.join(HOME, 'proxyflag-dsh.txt'), '');
 const flagCl = readOr(path.join(HOME, 'proxyflag-claude.txt'), '');
 const e29v7 = flagDs === '1' && flagCl === 'undefined';
+// (f) 桌面端 hook 看不到新用户环境变量：llm-api 在变量缺失时从 AGENTMEM_HOME/model-keys.json 补；
+//     调用方已经显式给出的值优先，不能被文件里的旧值盖掉。直接走真实 llm-api + 本地假 API。
+const KEY_HOME29 = path.join(HOME, 'model-key-home');
+const FILE_KEY29 = 'test-key-from-local-file-29v7';
+fs.mkdirSync(KEY_HOME29, { recursive: true });
+fs.writeFileSync(path.join(KEY_HOME29, 'model-keys.json'), JSON.stringify({ DEEPSEEK_API_KEY: FILE_KEY29 }), 'utf8');
+fs.writeFileSync(FAKE_MODE, 'ok', 'utf8');
+fs.rmSync(FAKE_LOG, { force: true });
+const runWithKey29 = (key) => spawnSync(process.execPath,
+  [path.join(REPO, 'bin', 'llm-api.mjs'), '--base', `http://127.0.0.1:${fakePort}`, '--key-env', 'DEEPSEEK_API_KEY', '--model', 'x'],
+  { input: '你好', env: { ...process.env, AGENTMEM_HOME: KEY_HOME29, DEEPSEEK_API_KEY: key }, encoding: 'utf8' });
+const keyFallback29 = runWithKey29('');
+const keyExplicit29 = runWithKey29(KEY29);
+const keyAuths29 = fakeReqs().map((r) => r.auth);
+const f29v7 = keyFallback29.status === 0 && keyExplicit29.status === 0
+  && keyAuths29.length === 2 && keyAuths29[0] === `Bearer ${FILE_KEY29}` && keyAuths29[1] === `Bearer ${KEY29}`;
 const leaked = [r29v7a, r29v7b, r29v7c].some((r) => `${r.stdout}${r.stderr}`.includes(KEY29)) || bodyLeak
+  || [keyFallback29, keyExplicit29].some((r) => `${r.stdout}${r.stderr}`.includes(FILE_KEY29) || `${r.stdout}${r.stderr}`.includes(KEY29))
   || readOr(path.join(HOME, 'auto.log'), '').includes(KEY29);
 fakeProc.kill();
 fs.writeFileSync(cfgPath, goodCfg, 'utf8');
 fs.rmSync(PEND, { recursive: true, force: true });
 ok('29v7 直接调 API 的审核者：提示经标准输入送到 API、密钥只在请求头里；API 报错按运行故障熔断',
-  a29v7 && b29v7 && c29v7 && c2v7 && c3v7 && d29v7 && e29v7 && !leaked,
+  a29v7 && b29v7 && c29v7 && c2v7 && c3v7 && d29v7 && e29v7 && f29v7 && !leaked,
   `(a) 通过、请求内容对=${a29v7}（${JSON.stringify(reqA[0] ? { url: reqA[0].url, model: reqA[0].body.model } : null)}）；`
   + `(b) 502 两次后熔断=${b29v7}；(c) 401 回显的密钥被抹掉=${c29v7}；(c2) 十一种回显写法都抹干净=${c2v7}${c2fail.length ? `（${c2fail.join(' | ')}）` : ''}；(c3) 超长密钥不撑爆脱敏=${c3v7}（原样回显 ${long29['401raw'].length} 字、近似回显 ${long29['401nearkey'].length} 字）；(d) 回答被截断按失败算=${d29v7}；`
-  + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；输出和请求体里都没有密钥=${!leaked}；`
+  + `(e) 直接调 API 的那一家带着代理开关、claude 不带=${e29v7}（${flagDs} / ${flagCl}）；(f) 密钥文件兜底且显式环境优先=${f29v7}（${keyAuths29.length} 次请求）；输出和请求体里都没有密钥=${!leaked}；`
   + `stderr(c)：${r29v7c.stderr.replace(/\s+/g, ' ').slice(0, 120)}`);
 
 // ---- 29w3. 审核前对着现在的库再查一次重复：同一批里讲同一件事的几条，第一条进库后，

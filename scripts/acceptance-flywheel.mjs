@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const REPO = path.resolve(import.meta.dirname, '..');
 const CLI = path.join(REPO, 'bin', 'memo.mjs');
@@ -91,7 +92,9 @@ fs.writeFileSync(path.join(HOME, 'scribes.json'), JSON.stringify({
   codex: { model: 'stub', format: 'codex', transcripts: [path.join(XT, '*.jsonl').replace(/\\/g, '/')], runner: 'codex' },
 }, null, 2), 'utf8');
 const STUB_ENV = {
-  AGENTMEM_RUNNER_EXEC: JSON.stringify({ claude: ['node', STUB, 'claude'], codex: ['node', STUB, 'codex'] }),
+  AGENTMEM_RUNNER_EXEC: JSON.stringify({
+    claude: ['node', STUB, 'claude'], codex: ['node', STUB, 'codex'], deepseek: ['node', STUB, 'dsh'],
+  }),
 };
 
 // ---------------------------------------------------------------- 合成记忆
@@ -354,6 +357,113 @@ const confirmedAfterRescan = allSignals().filter((r) => r.kind === 'inject_confi
 ok('F4 同一会话重扫两次：inject_confirmed 不重复',
   confirmedBeforeRescan === confirmedAfterRescan && confirmedAfterRescan === 4,
   `重扫前 ${confirmedBeforeRescan} 条，重扫后 ${confirmedAfterRescan} 条`);
+
+// ---------------------------------------------------------------- F14 DSH 原始 v3/v4 注入确认
+// 真实结构：session 头给 id；user/message.data.source.kind=agentmem-dsh-recall；
+// 完整正文在 data.content，时间是顶层 epoch milliseconds。projcache 只负责 completed-turn 主读取。
+const DSH_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-flywheel-dsh-'));
+const DT = path.join(DSH_HOME, 'dt');
+const DRAW = path.join(DSH_HOME, 'raw');
+fs.mkdirSync(DT, { recursive: true });
+fs.mkdirSync(DRAW, { recursive: true });
+fs.cpSync(path.join(HOME, 'log'), path.join(DSH_HOME, 'log'), { recursive: true });
+fs.writeFileSync(path.join(DSH_HOME, 'scribes.json'), JSON.stringify({
+  dsh: {
+    model: 'stub', format: 'dsh', transcripts: [path.join(DT, '*.json').replace(/\\/g, '/')],
+    injectTranscripts: [
+      path.join(DRAW, '*', '*', 'session.v3.jsonl.zstd').replace(/\\/g, '/'),
+      path.join(DRAW, '*', '*', 'session.v4.jsonl.zstd').replace(/\\/g, '/'),
+    ],
+    runner: 'deepseek',
+  },
+}, null, 2), 'utf8');
+// 一轮已完成且有工具耗时：确认旁路跑完后，原有 completed-turn 提取仍照常走桩模型。
+fs.writeFileSync(path.join(DT, 'dsh-main.json'), JSON.stringify({ record: {
+  identity: { formatVersion: 4, cwd: PROJ },
+  rows: {
+    titleInput: { val: { first: { text: longAsk } } },
+    turnBoundary: { val: { openTurnStartSeq: null } },
+    sessionStats: { val: { toolMs: 1000 } },
+    turnOutline: { val: { turns: [{ turn: 1, seq: 5, prompt: longAsk, response: longReply }] } },
+  },
+} }), 'utf8');
+const dshTs = (offsetMs) => new Date(Date.parse(attemptTs) + offsetMs).toISOString();
+const dshMessage = (block, ts, kind = 'agentmem-dsh-recall', seq = 10) => ({
+  type: 'user/message', seq, time: Date.parse(ts),
+  data: {
+    content: [{ type: 'text', text: block }], source: { kind }, role: 'user', id: crypto.randomUUID(),
+  },
+});
+const writeDshRaw = (sid, version, events, seeded = false) => {
+  const rows = [
+    { type: 'session', version, id: sid, createdAt: Date.parse(attemptTs) - 10000, cwd: PROJ, isSeeded: seeded },
+    ...events,
+  ];
+  // 每行独立一帧，走和真实会话相同的多帧 zstd 读取路径。
+  const frames = rows.map((row) => zlib.zstdCompressSync(Buffer.from(`${JSON.stringify(row)}\n`, 'utf8')));
+  const dir = path.join(DRAW, 'encoded-cwd', sid);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, `session.v${version}.jsonl.zstd`), Buffer.concat(frames));
+};
+const SID14V4 = 'f1400000-0000-4000-8000-000000000001';
+const SID14V3 = 'f1400000-0000-4000-8000-000000000002';
+const SID14FORK = 'f1400000-0000-4000-8000-000000000003';
+writeDshRaw(SID14V4, 4, [dshMessage(injection([memA.title, memB.title]), dshTs(1000))]);
+writeDshRaw(SID14V3, 3, [
+  // 同样的抬头和标题，但来源是普通用户：不得确认，也不得消耗这一批次的配对机会。
+  dshMessage(injection([memB.title]), dshTs(1000), 'user', 10),
+  dshMessage(injection([memA.title]), dshTs(2000), 'agentmem-dsh-recall', 11),
+]);
+const forkOwnAttempt = dshTs(60000);
+writeDshRaw(SID14FORK, 4, [
+  // 继承前缀里的父注入不能记到子 session；最后一条 inherited end-seed 之后才是自己的事件。
+  dshMessage(injection([memB.title]), dshTs(1000), 'agentmem-dsh-recall', 10),
+  { type: 'session/end-seed', seq: 11, time: Date.parse(dshTs(2000)), data: { inherited: true } },
+  dshMessage(injection([memA.title]), dshTs(61000), 'agentmem-dsh-recall', 12),
+], true);
+appendSignals('dsh', [
+  attempt(SID14V4, memA.id, 1), attempt(SID14V4, memB.id, 2),
+  attempt(SID14V3, memA.id, 1), attempt(SID14V3, memB.id, 2),
+  attempt(SID14FORK, memB.id, 2),
+  { ...attempt(SID14FORK, memA.id, 1), ts: forkOwnAttempt },
+], DSH_HOME);
+const dshFirst = scribe({}, DSH_HOME);
+const dshConfirmed = allSignals(DSH_HOME).filter((row) => row.kind === 'inject_confirmed');
+const dshConfirmedFor = (sid) => dshConfirmed.filter((row) => row.session === sid);
+ok('F14 DSH v4/v3 正常确认；同抬头普通消息不确认；seeded 父注入不记到子会话',
+  dshFirst.status === 0
+  && dshConfirmedFor(SID14V4).length === 2
+  && dshConfirmedFor(SID14V3).length === 1 && dshConfirmedFor(SID14V3)[0].memory === memA.id
+  && dshConfirmedFor(SID14FORK).length === 1 && dshConfirmedFor(SID14FORK)[0].memory === memA.id
+  && dshConfirmedFor(SID14FORK)[0].attemptTs === forkOwnAttempt
+  && dshConfirmed.length === 4,
+  `scribe 退出 ${dshFirst.status}；v4=${JSON.stringify(dshConfirmedFor(SID14V4))}；`
+  + `v3=${JSON.stringify(dshConfirmedFor(SID14V3))}；fork=${JSON.stringify(dshConfirmedFor(SID14FORK))}；`
+  + `stderr=${JSON.stringify(dshFirst.err.slice(0, 240))}`);
+const dshBeforeRescan = dshConfirmed.length;
+const DSH_READ_LOG = path.join(DSH_HOME, 'dsh-reads.log');
+const DSH_READ_PRELOAD = path.join(DSH_HOME, 'trace-dsh-reads.cjs');
+fs.writeFileSync(DSH_READ_PRELOAD, `
+const fs = require('node:fs');
+const originalReadFileSync = fs.readFileSync;
+fs.readFileSync = function (file, ...args) {
+  if (/session\.v[34]\.jsonl\.zstd$/.test(String(file))) {
+    fs.appendFileSync(process.env.DSH_READ_LOG, String(file) + '\\n');
+  }
+  return originalReadFileSync.call(fs, file, ...args);
+};
+`, 'utf8');
+const dshSecond = scribe({
+  NODE_OPTIONS: `--require=${DSH_READ_PRELOAD.replace(/\\/g, '/')}`, DSH_READ_LOG,
+}, DSH_HOME);
+const dshAfterRescan = allSignals(DSH_HOME).filter((row) => row.kind === 'inject_confirmed').length;
+const dshReadsAgain = nonEmpty(read(DSH_READ_LOG));
+ok('F14 DSH 重扫不重复；全确认会话跳过解压，仍有未确认信号的会话保留重读',
+  dshSecond.status === 0 && dshBeforeRescan === 4 && dshAfterRescan === 4
+  && !dshReadsAgain.some((file) => file.includes(SID14V4))
+  && dshReadsAgain.some((file) => file.includes(SID14V3))
+  && dshReadsAgain.some((file) => file.includes(SID14FORK)),
+  `重扫前 ${dshBeforeRescan} 条，重扫后 ${dshAfterRescan} 条；读取=${JSON.stringify(dshReadsAgain)}`);
 
 // ---------------------------------------------------------------- F9-F11 注入块与尝试批次配对
 // 每次都从注入块自己的 timestamp 找同会话、之前 120 秒内最近的批次；

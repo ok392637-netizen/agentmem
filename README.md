@@ -161,9 +161,16 @@ memo pending           # see pending and rejected candidates
 - dsh: run `node scripts/install-dsh-plugin.mjs` from the repo. The installer writes this repo's recall-script path into the installed copy of the plugin, and reads (never writes) `~/.dsh/profiles/web/cordis.patch.yml` to check that the plugin is enabled (`insert: agentmem-dsh-recall`, or `name: agentmem-dsh-recall` in an `insert` list), telling you to add it if it is missing.
   `--dsh-home <dsh root>` or `--dest <plugin dir>` changes where it installs; the `AGENTMEM_RECALL_HOOK` environment variable takes precedence for the recall script.
   ⚠️ After moving the repo, rerun the installer or set `AGENTMEM_RECALL_HOOK`; if the script cannot be found, the plugin says so once per process in `dsh-recall.log` under `AGENTMEM_HOME` (default `~/.agentmem`), and dsh carries on.
+  If a DSH upgrade leaves Stop automation unregistered because the hooks bridge resolves an old protocol, run `node scripts/ensure-dsh-hook-protocol.mjs`; it checks the desktop profile and installs the matching protocol only when required exports are missing. Restart DSH after a repair.
 
 Models are configured in `~/.agentmem/scribes.json` (generated from `DEFAULT_SCRIBES` in `lib/scribe.mjs` the first time `scribe` / `review` / `handoff` runs). **Model names will rot**, so they live there rather than in the code.
 Each agent sets only `runner` (how to call the model) and `model`; **agentmem builds the command line itself** — the config cannot contain commands:
+
+On Windows, a desktop app started by an already-running Explorer may not see newly changed user environment variables. As an optional fallback for `DEEPSEEK_API_KEY` / `MOONSHOT_API_KEY`, create `~/.agentmem/model-keys.json` containing only those names and their values. Existing non-empty environment variables always win; a missing or unreadable file is ignored. Restrict the file to the current user after creating it:
+
+```powershell
+icacls "$env:USERPROFILE\.agentmem\model-keys.json" /inheritance:r /grant:r "${env:USERNAME}:(F)"
+```
 
 | runner | How it is called | Why |
 |---|---|---|

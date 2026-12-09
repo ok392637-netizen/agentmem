@@ -13,6 +13,7 @@
 // 所有输出（包括错误）都先抹掉密钥：有的服务在 401 的响应里会把收到的 Authorization 原样回显（第二十轮复核）。
 // 代理：调用方（runModel）起这个进程时设 NODE_USE_ENV_PROXY=1，Node 自带的 fetch 才会照 HTTPS_PROXY / NO_PROXY 走。
 import process from 'node:process';
+import { applyModelKeys } from '../lib/model-keys.mjs';
 
 const argOf = (name) => {
   const i = process.argv.indexOf(name);
@@ -64,6 +65,8 @@ async function main() {
   const keyEnv = argOf('--key-env');
   const model = argOf('--model');
   if (!base || !keyEnv || !model) fail('用法：--base <URL> --key-env <环境变量名> --model <模型>');
+  // 环境里没有时从 <AGENTMEM_HOME>/model-keys.json 补（桌面端 hook 的环境继承不到用户变量，见 lib/model-keys.mjs）
+  applyModelKeys();
   key = process.env[keyEnv] || '';
   if (!key) fail(`环境变量 ${keyEnv} 没有设`);
 
