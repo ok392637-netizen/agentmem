@@ -5,7 +5,7 @@
 让几个编程 agent 共用一份本地记忆：一个 agent 踩过的坑，别的 agent 下次能搜到；
 谁最近在哪个目录干活、哪个文件被谁改过、这个仓库上次做到哪，都查得到。
 
-支持 Claude Code（`claude`）、Codex（`codex`）、作者用来跑 DeepSeek 模型的终端 agent（`dsh`）和 Kimi Code（`kimi`）。
+支持 Claude Code（`claude`）、Codex（`codex`）、DeepSeek 终端 agent（`dsh`）、Antigravity（`antigravity`）、OpenCode（`opencode`）和 Kimi Code（`kimi`）。
 记忆库在本机 `~/.agentmem`：真相源是能直接 `cat` 的 JSONL，索引是删了能重建的 SQLite；**不需要服务器，也没有云同步**。
 注意：开了自动记忆的话，会话片段会交给你在 `scribes.json` 里配的模型（Claude / Codex 的命令行，或 DeepSeek / Kimi 的 API）去判断和审核 —— 那一步离开本机，需要相应的账号或 API key。
 
@@ -16,18 +16,18 @@
 | | 怎么用 | 一句话 |
 |---|---|---|
 | 共享知识 | `memo add` / `memo recall` | 任一 agent 写的，其它 agent 能检索到；字面 + 语义两路粗筛，再用交叉编码器精排 |
-| 自动记忆 | 会话结束（Claude）/ 每轮回复结束（Codex、dsh）的 hook | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库（claude / codex / dsh） |
+| 自动记忆 | 会话结束（Claude）/ 每轮回复结束（Codex、dsh、Antigravity）的 hook + SQLite WAL 只读解析（OpenCode） | 从会话记录里找值得长期记住的经验，交给**另一家**的模型审，通过才进库 |
 | 提问前召回 | 提问的 hook | 每个会话第一次正经提问时（12 个字以上），注入最相关的至多 2 条记忆；提到「继续 / 上次 / 下一步」时附上交接点 |
 | 撞车预警 | `memo who` | 15 分钟内谁用过 `memo`、在哪个目录，目录相同或上下级就提醒（不监控文件系统） |
 | 归属 | 每条记录自带 | 每条记忆都知道是谁写的；命令行写记忆时没有默认身份 |
 | 代码修改历史 | `memo history` | 某个文件被哪个 agent、什么时候、在哪条请求的上下文里、用什么工具改过 |
 | 仓库交接点 | `memo recall --facts` | 这个仓库上次做到哪、没做完什么、下一步是什么 |
-| 网页界面 | `memo ui` | 只在本机打开：看 / 搜 / 改记忆，审候选，看交接点和修改历史 |
+| 网页界面 | `memo ui` | 只在本机打开的三栏工作台，支持浅色 / 深色双主题与键盘导航：看 / 搜 / 改记忆，审候选，看交接点和修改历史 |
 
 > **关于这个仓库**：这是作者自己机器上的多 agent 记忆层，按自己的需求写，**只在 Windows 11 上实测过**，下文的「本机」「实测」都指那台机器。
 > Linux 的锁没验证过，macOS 上 scribe / review 会拒绝运行（见「已知边界」）。
 > 验收脚本用到 WMI、junction 这些 Windows 特有的东西；`acceptance-core.mjs` 默认使用临时合成旧库，也可用 `AGENTMEM_LEGACY_DB` 指定只读源库；
-> 召回基准跑在作者的私人记忆库上，没有随仓库发布。所以它更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
+> 召回基准跑在作者的私人记忆库上，当前开源工作树中不含这两个脚本。所以它更适合当设计参考读：真相源选型、检索的实测取舍、自动记忆的「恰好一次」怎么做。
 > 发布前复核留下、不挡发布的问题列在 [docs/known-issues.md](docs/known-issues.md)。MIT 许可。
 
 ## 装
@@ -53,7 +53,9 @@ npm link          # 把 memo 命令放到 PATH 上（npm 的全局 bin 目录要
 |---|---|
 | **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` |
 | **codex** | `~/.codex/config.toml` → `[shell_environment_policy.set]` 下 `AGENTMEM_AGENT = "codex"` |
-| **kimi** | 配置里没有注入环境变量的地方 → 每次带 `--agent kimi` |
+| **antigravity** | 每次带 `--agent antigravity`（钩子桥接：`bin/antigravity-hook.mjs`） |
+| **opencode** | 每次带 `--agent opencode`（以 SQLite WAL 只读方式解析 `~/.local/share/opencode/opencode.db`） |
+| **kimi** | 配置里没有注入环境变量的地方 → 每次带 `--agent kimi`（召回适配器：`bin/kimi-recall-hook.mjs`） |
 | **dsh** | 同上 → 每次带 `--agent dsh` |
 
 kimi 和 dsh 把这句写进各自的指令文件即可：**「记忆用 `memo`，每次带 `--agent kimi`」**（dsh 那边写 `--agent dsh`）。
@@ -122,7 +124,7 @@ memo ui                          # 本机网页界面：看 / 搜 / 改记忆、
 
 `scripts/bench-recall.mjs` 是这些结论的来源：14 条转述型查询（刻意避开标题用词）
 + 8 条字面型查询（粘报错串/标识符）+ 6 条真闲聊，量的是**正确那条排第几**。
-（它和 `bench-rerank.mjs` 跑在作者的私人记忆库上，开源版不含这两个脚本。）
+（它和 `bench-rerank.mjs` 跑在作者的私人记忆库上，当前开源工作树中不含这两个脚本。）
 
 ## 迁移历史记忆
 
@@ -133,12 +135,12 @@ memo reindex
 
 幂等，跑几次都一样。归属统一写 `legacy:claude-memo` —— 不假装是某个 agent 写的。
 
-## 自动记忆（claude / codex / dsh）
+## 自动记忆（claude / codex / dsh / antigravity / opencode）
 
 不用自己想着写。每家的会话结束 hook 都会在后台：
 
-1. **scribe** —— 扫三家新增的会话记录，各用**自己家族的小模型**判断有没有值得长期记住的事
-2. **review** —— 候选交给**环形下一家**的模型审，通过了才进库
+1. **scribe** —— 扫 `~/.agentmem/scribes.json` 中各已配置 agent 新增的会话记录，各用对应配置的小模型判断有没有值得长期记住的事
+2. **review** —— 候选交给 **`scribes.json` 键顺序里的下一家**模型审（末尾回绕到首位），通过了才进库
 
 ```bash
 memo scribe --init     # 首次必跑：水位对齐到当前末尾，历史不回溯
@@ -158,6 +160,24 @@ memo pending           # 看待审的 + 被驳回的
   `node "<仓库>/bin/recall-hook.mjs" --agent codex`；然后先跑 `node scripts/codex-hook-trust.mjs --verify`（只对照、不改文件），
   对上了再 `--write` 登记 —— 没登记的 hook 会被 codex 静默跳过（见下面「六个接线上的坑」）。
   `--verify` 是拿 codex 配置里**已有**的登记条目验算法；全新的配置里一条都没有时，它验不了什么，只是列出缺哪几条。
+- Antigravity：将 `PreInvocation` 与 `Stop` 钩子接到 `bin/antigravity-hook.mjs`。
+  ⚠️ **Windows 引号避坑**（见 `bin/antigravity-hook.mjs`）：Windows 上 Antigravity 通过 Go 的 `cmd /c` 启动钩子，会把命令中的双引号 `"` 转义成 `\"`，导致带引号的路径报 `MODULE_NOT_FOUND`。`hooks.json` 的 `command` 字符串内部**严禁出现双引号**，请使用不含空格与双引号的路径（或插件目录内相对路径脚本）：
+  ```json
+  "PreInvocation": [{ "hooks": [{ "type": "command", "command": "node <无空格仓库路径>/bin/antigravity-hook.mjs --event PreInvocation" }] }],
+  "Stop":          [{ "hooks": [{ "type": "command", "command": "node <无空格仓库路径>/bin/antigravity-hook.mjs --event Stop" }] }]
+  ```
+- OpenCode：在 `~/.agentmem/scribes.json` 中补全完整的 `opencode` 条目（含用于 SQLite 发现的 `format`、`transcripts`，以及 `runner`、`model` 四个字段——`assertRunners()` 会对整份配置的 `runner` 和 `model` 做全局校验，缺失或非法会阻断所有 agent 的自动提取与审核）：
+  ```json
+  "opencode": {
+    "format": "opencode",
+    "transcripts": ["~/.local/share/opencode/opencode.db"],
+    "runner": "deepseek",
+    "model": "deepseek-flash"
+  }
+  ```
+  `lib/opencode-db.mjs` 以只读 SQLite WAL 快照读取，不锁主进程。
+  ⚠️ **存量会话必做初始化**：新增 `opencode` 条目后、开启后台自动扫描前，务必立即运行 `memo scribe --init --agent opencode`，把既有 OpenCode 会话水位对齐到当前末尾；否则既有历史会话会从位置 0 被扫描并送入配置的模型。同时注意按下方键顺序规则把它排在异族相邻位置。
+- Kimi Code（仅自动召回）：在 Kimi 的 `config.toml` 中将 `UserPromptSubmit` 指向 `node "<仓库>/bin/kimi-recall-hook.mjs"`。
 - dsh：在仓库中运行 `node scripts/install-dsh-plugin.mjs`；安装器将该仓库的召回脚本路径写入插件副本，并只读检查 `~/.dsh/profiles/web/cordis.patch.yml` 的启用项（`insert: agentmem-dsh-recall`，或 `insert` 列表中的 `name: agentmem-dsh-recall`），缺失时提示手动添加。
   可用 `--dsh-home <dsh 根目录>` 或 `--dest <插件目录>` 改安装位置；环境变量 `AGENTMEM_RECALL_HOOK` 可优先指定召回脚本。
   ⚠️ 仓库移动后需重跑安装脚本或设置 `AGENTMEM_RECALL_HOOK`；找不到脚本时，插件在 `AGENTMEM_HOME`（默认 `~/.agentmem`）下的 `dsh-recall.log` 中每进程提示一次，dsh 照常继续。
@@ -182,15 +202,18 @@ icacls "$env:USERPROFILE\.agentmem\model-keys.json" /inheritance:r /grant:r "${e
 cmd 会再解释一遍参数 —— Codex 第二十轮复核实测，`model` 写成 `safe&echo…&rem` 就多执行了一条命令、还把后面的安全参数截掉了；
 经 cmd 起的命令行里出现 cmd 元字符一律不跑（第二道）。`base`（直接调 API 的地址）只认 https，本机回环的 http 只给验收用。
 
-环是 claude → codex → dsh → claude，**审核者永远是异族**：
+`DEFAULT_SCRIBES`（`lib/scribe.mjs`）的默认四家审核环为 **claude → codex → dsh → antigravity → claude**，候选交给 **`scribes.json` 键顺序的下一家**（末尾回绕）：
 
-| agent | scribe 用 | 审核它的 | 记录 | 唤起 |
+| agent | 默认 scribe runner / 模型 | 默认审核者（环上顺序下一家） | 记录 | 唤起 |
 |---|---|---|---|---|
-| claude | `haiku` | codex 的 `gpt-5.6-luna` | `SessionEnd` hook | `UserPromptSubmit` hook |
-| codex | `gpt-5.6-luna` @`low` | dsh 那一家的 `deepseek-flash`（直接调 API） | `Stop` hook | `UserPromptSubmit` hook |
-| dsh | `deepseek-flash`（直接调 API） | claude 的 `haiku` | `Stop` hook（走官方 bridge 插件）| 自写 cordis 插件 |
+| claude | `claude` / `haiku` | codex（`codex` / `gpt-5.6-luna`） | `SessionEnd` hook | `UserPromptSubmit` hook |
+| codex | `codex` / `gpt-5.6-luna` @`low` | dsh（`deepseek` / `deepseek-flash`，直连 DeepSeek API） | `Stop` hook | `UserPromptSubmit` hook |
+| dsh | `deepseek` / `deepseek-flash`（直连 DeepSeek API） | antigravity（`kimi` / `kimi-k2.7-code-highspeed`，直连 Moonshot API） | `Stop` hook / 自写 cordis 插件 | 自写 cordis 插件 |
+| antigravity | `kimi` / `kimi-k2.7-code-highspeed`（直连 Moonshot API） | claude（`claude` / `haiku`） | `Stop` hook（`bin/antigravity-hook.mjs`） | `PreInvocation` hook（`bin/antigravity-hook.mjs`） |
 
-**scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里** —— 所以任一家的 hook 都能扫全部三家，
+> ⚠️ **自定义 `scribes.json` 时注意**：`reviewerOf()` 仅按配置对象的键顺序取下一项，**不自动校验模型厂商是否异族**。新增 `opencode` 或移除某家（例如 `claude`）时，请手动调整键顺序，确保相邻两项使用不同厂商的 runner/模型。
+
+**scribe 从磁盘读 transcript，不需要跑在被扫的那个进程里** —— 所以任一家的 hook 都能扫全部已配置 agent，
 日志 append-only，晚扫不丢。
 
 六个接线上的坑，都踩过：
@@ -415,8 +438,9 @@ memo ui                 # 在 127.0.0.1:7777 起一个本机服务，并用默�
 memo ui --port 8800 --no-open
 ```
 
-左边是 **记忆 / 交接点 / 待审 / 在线 / 修改历史** 五页。能看也能改：新建、编辑、忘记记忆（都能撤销），人工通过 / 驳回待审候选，按文件查修改历史。
-界面默认英文，在侧栏的「界面语言」里可以切到中文（选择记在这个浏览器里，只存语言，不存令牌）。
+视口锁定的三栏工作台，左侧是 **记忆 / 交接点 / 待审 / 在线 / 修改历史** 五页。支持新建、编辑、忘记记忆（都能撤销），人工通过 / 驳回待审候选，按文件查修改历史。
+支持浅色 / 深色双主题（默认跟随系统，侧栏可手动切换）与键盘快捷键（`/` 聚焦搜索、`↑`/`↓` 或 `j`/`k` 切换条目、`Esc` 收起行内编辑器）。
+界面默认英文，在侧栏的「界面语言」里可切到中文（`localStorage` 只保存语言和主题偏好，绝不存令牌）。
 它是命令行的另一张脸，不是另一套逻辑：读写都走和 CLI 同一份代码、同一个日志、同一把锁。设计见 [docs/design-ui.md](docs/design-ui.md)。
 
 | | 怎么做 | 为什么 |

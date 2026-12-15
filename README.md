@@ -5,7 +5,7 @@
 One local memory shared by several coding agents: a pitfall one agent ran into can be found by the others next time;
 who has been working in which directory, which agent changed which file, and where a repo was left off are all one query away.
 
-Works with Claude Code (`claude`), Codex (`codex`), the terminal agent the author uses for DeepSeek models (`dsh`), and Kimi Code (`kimi`).
+Works with Claude Code (`claude`), Codex (`codex`), the terminal agent for DeepSeek models (`dsh`), Antigravity (`antigravity`), OpenCode (`opencode`), and Kimi Code (`kimi`).
 The memory store lives on your machine in `~/.agentmem`: the source of truth is plain JSONL you can `cat`, and the index is a SQLite file you can delete and rebuild. **No server, no cloud sync.**
 Note: if you turn on auto-memory, session excerpts are sent to the models you configure in `scribes.json` (the Claude / Codex CLIs, or the DeepSeek / Kimi APIs) to be judged and reviewed — that step leaves your machine and needs the corresponding account or API key.
 
@@ -16,18 +16,18 @@ Note: if you turn on auto-memory, session excerpts are sent to the models you co
 | | How | In one line |
 |---|---|---|
 | Shared knowledge | `memo add` / `memo recall` | Anything one agent writes, the others can retrieve; lexical + semantic first-stage retrieval, then a cross-encoder rerank |
-| Auto-memory | Hooks at session end (Claude) / after every reply (Codex, dsh) | Finds experience worth keeping in session transcripts and has a model **from a different vendor** review it; only approved items get in (claude / codex / dsh) |
+| Auto-memory | Hooks at session end (Claude) / after every reply (Codex, dsh, Antigravity) + SQLite WAL transcript reader (OpenCode) | Finds experience worth keeping in session transcripts and has a model **from a different vendor** review it; only approved items get in |
 | Recall before a prompt | Prompt-submit hook | On the first real prompt of a session (12+ characters), injects at most 2 of the most relevant memories; when the prompt says "continue / last time / next step", attaches the repo's handoff notes |
 | Collision warning | `memo who` | Who used `memo` in the last 15 minutes and in which directory; warns when directories are the same or nested (it does not watch the file system) |
 | Attribution | Built into every record | Every memory knows who wrote it; writing from the CLI has no default identity |
 | Edit history | `memo history` | Which agent changed a file, when, in the context of which request, and with which tool |
 | Repo handoffs | `memo recall --facts` | Where a repo was left off: what got done, what is unfinished, what comes next |
-| Web UI | `memo ui` | Opens on this machine only: browse / search / edit memories, review candidates, see handoffs and edit history |
+| Web UI | `memo ui` | Local-only 3-pane workbench with Light/Dark themes and keyboard navigation: browse / search / edit memories, review candidates, see handoffs and edit history |
 
 > **About this repo**: this is the multi-agent memory layer on the author's own machine, built for the author's own needs and **tested only on Windows 11** — "this machine" and "measured" below refer to that machine.
 > The Linux locks are unverified, and on macOS scribe / review refuse to run (see "Known limits").
 > The acceptance scripts use Windows-specific things such as WMI and junctions; `acceptance-core.mjs` uses a temporary synthetic legacy database by default, and `AGENTMEM_LEGACY_DB` points it at a read-only source database instead.
-> The recall benchmarks run against the author's private memory store and are not published. So the repo reads best as a design reference: choosing a source of truth, measured retrieval trade-offs, and how auto-memory achieves "exactly once".
+> The recall benchmarks run against the author's private memory store and are excluded from the current open-source tree. So the repo reads best as a design reference: choosing a source of truth, measured retrieval trade-offs, and how auto-memory achieves "exactly once".
 > Issues found in pre-release reviews that did not block the release are listed in [docs/known-issues.md](docs/known-issues.md). The design documents under `docs/` are in Chinese. MIT licensed.
 
 ## Install
@@ -53,7 +53,9 @@ Each agent uses its own name. Write operations such as `memo add` / `forget` hav
 |---|---|
 | **claude** | `~/.claude/settings.json` → `env.AGENTMEM_AGENT = "claude"` |
 | **codex** | `~/.codex/config.toml` → under `[shell_environment_policy.set]`, `AGENTMEM_AGENT = "codex"` |
-| **kimi** | Its config has no place to inject environment variables → pass `--agent kimi` every time |
+| **antigravity** | Pass `--agent antigravity` (hook bridge: `bin/antigravity-hook.mjs`) |
+| **opencode** | Pass `--agent opencode` (transcripts read safely from `~/.local/share/opencode/opencode.db` in SQLite WAL read-only mode) |
+| **kimi** | Its config has no place to inject environment variables → pass `--agent kimi` every time (recall adapter: `bin/kimi-recall-hook.mjs`) |
 | **dsh** | Same → pass `--agent dsh` every time |
 
 For kimi and dsh, put this line in their instruction files: **"Use `memo` for memory, always with `--agent kimi`"** (for dsh, write `--agent dsh`).
@@ -122,7 +124,7 @@ Four measured findings, each of which overturned an earlier assumption:
 
 These findings come from `scripts/bench-recall.mjs`: 14 paraphrase queries (deliberately avoiding the titles' wording)
 + 8 lexical queries (pasted error strings / identifiers) + 6 pieces of genuine small talk, measuring **what rank the correct entry lands at**.
-(It and `bench-rerank.mjs` run against the author's private memory store; the open-source version does not include them.)
+(It and `bench-rerank.mjs` run against the author's private memory store and are excluded from the current open-source tree.)
 
 ## Migrating old memories
 
@@ -133,12 +135,12 @@ memo reindex
 
 Idempotent — run it as often as you like. Everything is attributed to `legacy:claude-memo` — it does not pretend some agent wrote it.
 
-## Auto-memory (claude / codex / dsh)
+## Auto-memory (claude / codex / dsh / antigravity / opencode)
 
 You don't have to remember to write things down. Each agent's session-end hook runs, in the background:
 
-1. **scribe** — scans new transcript content from all three agents and uses **a small model from the same family as the agent whose transcript it is** to decide whether anything is worth keeping long-term
-2. **review** — hands each candidate to the model of **the next agent in the ring**; only approved candidates get in
+1. **scribe** — scans new transcript content from each configured agent in `~/.agentmem/scribes.json` and uses that entry's configured small model to decide whether anything is worth keeping long-term
+2. **review** — hands each candidate to **the next entry in `scribes.json` order** (wrapping around); only approved candidates get in
 
 ```bash
 memo scribe --init     # required once: aligns watermarks to the current end; history is not back-filled
@@ -158,6 +160,24 @@ memo pending           # see pending and rejected candidates
   `node "<repo>/bin/recall-hook.mjs" --agent codex` to `UserPromptSubmit`; then run `node scripts/codex-hook-trust.mjs --verify` first (compares only, changes no files),
   and once it matches, `--write` to register them — unregistered hooks are silently skipped by codex (see "Six wiring pitfalls" below).
   `--verify` checks the hashing algorithm against entries **already** registered in your codex config; on a fresh config with none, it cannot verify anything and only lists what is missing.
+- Antigravity: wire `PreInvocation` and `Stop` hooks to `bin/antigravity-hook.mjs`.
+  ⚠️ **Windows quoting constraint** (see `bin/antigravity-hook.mjs`): Antigravity launches hooks via `cmd /c` with Go escaping `"` into `\"`, which breaks quoted script paths with `MODULE_NOT_FOUND`. Never put double quotes inside the `command` string in `hooks.json` — use an unquoted path without spaces (or a relative script inside a plugin directory):
+  ```json
+  "PreInvocation": [{ "hooks": [{ "type": "command", "command": "node <repo-without-spaces>/bin/antigravity-hook.mjs --event PreInvocation" }] }],
+  "Stop":          [{ "hooks": [{ "type": "command", "command": "node <repo-without-spaces>/bin/antigravity-hook.mjs --event Stop" }] }]
+  ```
+- OpenCode: add a complete `opencode` entry with all four fields (`format` and `transcripts` for SQLite discovery, plus `runner` and `model` — `assertRunners()` validates `runner` and `model` across the whole `scribes.json` and rejects all agents if either is missing/invalid) to `~/.agentmem/scribes.json`:
+  ```json
+  "opencode": {
+    "format": "opencode",
+    "transcripts": ["~/.local/share/opencode/opencode.db"],
+    "runner": "deepseek",
+    "model": "deepseek-flash"
+  }
+  ```
+  `lib/opencode-db.mjs` reads consistent read-only SQLite WAL snapshots without locking the live OpenCode process.
+  ⚠️ **Required before enabling auto-memory on existing OpenCode history**: run `memo scribe --init --agent opencode` immediately after adding the entry so existing sessions are watermarked to their current end instead of being scanned from position 0 and sent to the configured model. Also place `opencode` in `scribes.json` next to a different-vendor neighbor (see review ring order below).
+- Kimi Code (recall only): attach `node "<repo>/bin/kimi-recall-hook.mjs"` to `UserPromptSubmit` in Kimi's `config.toml`.
 - dsh: run `node scripts/install-dsh-plugin.mjs` from the repo. The installer writes this repo's recall-script path into the installed copy of the plugin, and reads (never writes) `~/.dsh/profiles/web/cordis.patch.yml` to check that the plugin is enabled (`insert: agentmem-dsh-recall`, or `name: agentmem-dsh-recall` in an `insert` list), telling you to add it if it is missing.
   `--dsh-home <dsh root>` or `--dest <plugin dir>` changes where it installs; the `AGENTMEM_RECALL_HOOK` environment variable takes precedence for the recall script.
   ⚠️ After moving the repo, rerun the installer or set `AGENTMEM_RECALL_HOOK`; if the script cannot be found, the plugin says so once per process in `dsh-recall.log` under `AGENTMEM_HOME` (default `~/.agentmem`), and dsh carries on.
@@ -182,15 +202,18 @@ Prompts always go through **stdin**, never the command line. `model` in the conf
 and cmd re-parses the arguments — in Codex review round 20, a `model` of `safe&echo…&rem` ran an extra command and cut off the safety flags after it;
 command lines started through cmd refuse to run if they contain any cmd metacharacter (a second layer). `base` (the API address for direct calls) accepts only https; plain http on loopback is for the acceptance tests only.
 
-The ring is claude → codex → dsh → claude, so **the reviewer is always from a different vendor**:
+The default ring in `DEFAULT_SCRIBES` (`lib/scribe.mjs`) is **claude → codex → dsh → antigravity → claude**, where each agent's candidates are reviewed by the **next key in `scribes.json` order** (wrapping around):
 
-| agent | scribe model | reviewed by | recorded by | recall triggered by |
+| agent | default scribe runner / model | default reviewed by (next key in ring) | recorded by | recall triggered by |
 |---|---|---|---|---|
-| claude | `haiku` | codex's `gpt-5.6-luna` | `SessionEnd` hook | `UserPromptSubmit` hook |
-| codex | `gpt-5.6-luna` @`low` | dsh's `deepseek-flash` (direct API) | `Stop` hook | `UserPromptSubmit` hook |
-| dsh | `deepseek-flash` (direct API) | claude's `haiku` | `Stop` hook (via the official bridge plugin) | custom cordis plugin |
+| claude | `claude` / `haiku` | codex (`codex` / `gpt-5.6-luna`) | `SessionEnd` hook | `UserPromptSubmit` hook |
+| codex | `codex` / `gpt-5.6-luna` @`low` | dsh (`deepseek` / `deepseek-flash`, direct DeepSeek API) | `Stop` hook | `UserPromptSubmit` hook |
+| dsh | `deepseek` / `deepseek-flash` (direct DeepSeek API) | antigravity (`kimi` / `kimi-k2.7-code-highspeed`, direct Moonshot API) | `Stop` hook / custom cordis plugin | custom cordis plugin |
+| antigravity | `kimi` / `kimi-k2.7-code-highspeed` (direct Moonshot API) | claude (`claude` / `haiku`) | `Stop` hook (`bin/antigravity-hook.mjs`) | `PreInvocation` hook (`bin/antigravity-hook.mjs`) |
 
-**scribe reads transcripts from disk; it does not need to run inside the process being scanned** — so any agent's hook can scan all three,
+> ⚠️ **Important when customizing `scribes.json`**: `reviewerOf()` selects the next entry purely by key order and does **not** enforce model-vendor distinctness automatically. When adding `opencode` or removing an agent (e.g. `claude`), arrange the keys in `scribes.json` so adjacent entries use different vendors/runners.
+
+**scribe reads transcripts from disk; it does not need to run inside the process being scanned** — so any agent's hook can scan all configured agents,
 and since the logs are append-only, a late scan loses nothing.
 
 Six wiring pitfalls, all hit in practice:
@@ -415,8 +438,9 @@ memo ui                 # starts a local server on 127.0.0.1:7777 and opens it i
 memo ui --port 8800 --no-open
 ```
 
-Five pages on the left: **Memories / Handoffs / Review / Active agents / File history**. You can view and change things: create, edit and forget memories (all undoable), approve / reject pending candidates by hand, and look up a file's edit history.
-The interface is in English by default; switch to Chinese from the Language menu in the sidebar (the choice is remembered in this browser — only the language is stored, never the token).
+Five views in the left rail of a viewport-locked 3-pane workbench: **Memories / Handoffs / Review / Active agents / File history**. You can create, edit and forget memories (all undoable), approve / reject pending candidates by hand, and inspect a file's edit history.
+Includes Light & Dark themes (follows system preference by default, with a manual switcher in the rail) and keyboard shortcuts (`/` to search, `↑`/`↓` or `j`/`k` to step through entries, `Esc` to dismiss inline editors).
+The interface is in English by default; switch to Chinese from the Language menu in the sidebar (only language and theme preferences are stored in `localStorage`, never the token).
 It is another face of the CLI, not a separate implementation: reads and writes go through the same code, the same log and the same lock as the CLI. Design: [docs/design-ui.md](docs/design-ui.md) (in Chinese).
 
 | | How | Why |
