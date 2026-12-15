@@ -1,5 +1,5 @@
 <!doctype html>
-<!-- 本机网页的静态骨架；服务白名单提供，app.js 按词典填充文本并读取 API 状态。 -->
+<!-- Local web workbench shell; served from static allowlist, hydrated by app.js with zero inline scripts or styles. -->
 <html lang="en">
 <head>
   <meta charset="utf-8">
@@ -11,21 +11,80 @@
 <body>
   <div class="shell">
     <nav class="nav" aria-label="Main navigation" data-i18n-aria="nav.label">
-      <div class="brand"><strong>agentmem</strong><span data-i18n="app.tagline">Local memory</span></div>
-      <div class="nav-items" id="nav-items">
-        <button type="button" data-page="memories" aria-current="page"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 3 8l9 5 9-5-9-5ZM3 13l9 5 9-5"/></svg><span data-i18n="nav.memories">Memories</span><span class="nav-count" id="memory-count"></span></button>
-        <button type="button" data-page="handoffs"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 13h5l1.5 3h5L16 13h5M5 5h14l2 8v6H3v-6l2-8Z"/></svg><span data-i18n="nav.handoffs">Handoffs</span></button>
-        <button type="button" data-page="pending"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9M12 7v5l3 2"/></svg><span data-i18n="nav.pending">Review</span><span class="nav-count" id="pending-count"></span></button>
-        <button type="button" data-page="presence"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0M16 4.5a3.5 3.5 0 0 1 0 7M18.5 20a6.5 6.5 0 0 0-2.5-5.1"/></svg><span data-i18n="nav.presence">Active agents</span><span class="nav-count" id="presence-count"></span></button>
-        <button type="button" data-page="history"><svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7M3 4v4h4M12 7v5l3 2"/></svg><span data-i18n="nav.history">File history</span></button>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 3.25 4 7.75 12 12.25 20 7.75 12 3.25Z"/>
+            <path d="M4 12.25 12 16.75 20 12.25"/>
+            <path d="M4 16.75 12 21.25 20 16.75"/>
+          </svg>
+        </span>
+        <div class="brand-copy">
+          <strong>agentmem</strong>
+          <span data-i18n="app.tagline">Local memory</span>
+        </div>
       </div>
+
+      <div class="nav-items" id="nav-items">
+        <button type="button" data-page="memories" aria-current="page">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 6.5A2 2 0 0 1 6.5 4.5h11a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2v-11Z"/><path d="M8.5 9.5h7M8.5 13h7M8.5 16.5h4.5"/></svg>
+          <span class="nav-label" data-i18n="nav.memories">Memories</span>
+          <span class="nav-count" id="memory-count"></span>
+        </button>
+        <button type="button" data-page="handoffs">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10M13 3l4 4-4 4"/><path d="M17 17H7M11 13l-4 4 4 4"/></svg>
+          <span class="nav-label" data-i18n="nav.handoffs">Handoffs</span>
+        </button>
+        <button type="button" data-page="pending">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="m8.75 12.25 2.25 2.25 4.5-4.75"/></svg>
+          <span class="nav-label" data-i18n="nav.pending">Review</span>
+          <span class="nav-count" id="pending-count"></span>
+        </button>
+        <button type="button" data-page="presence">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9.5" cy="8.5" r="3"/><path d="M3.5 19a6 6 0 0 1 12 0"/><circle cx="17" cy="9.5" r="2.25"/><path d="M16.5 14.5a4.5 4.5 0 0 1 4 4.5"/></svg>
+          <span class="nav-label" data-i18n="nav.presence">Active agents</span>
+          <span class="nav-count" id="presence-count"></span>
+        </button>
+        <button type="button" data-page="history">
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 12a7.5 7.5 0 1 0 2.2-5.3L4.5 9"/><path d="M4.5 4.5V9H9"/><path d="M12 8.25V12l2.75 1.75"/></svg>
+          <span class="nav-label" data-i18n="nav.history">File history</span>
+        </button>
+      </div>
+
       <div class="nav-footer">
-        <label class="language-picker" for="language"><span data-i18n="language.label">Language</span><select id="language"><option value="en" data-i18n="language.en">English</option><option value="zh" data-i18n="language.zh">Chinese</option></select></label>
-        <div class="local-note"><span class="live-dot" aria-hidden="true"></span><span><span data-i18n="local.note">Local only</span> <span id="local-address" class="mono"></span></span></div>
+        <div class="nav-shortcuts" aria-hidden="true">
+          <span class="shortcut-item"><kbd>/</kbd><span data-i18n="shortcut.search">Search</span></span>
+          <span class="shortcut-item"><kbd>↑</kbd><kbd>↓</kbd><span data-i18n="shortcut.navigate">Navigate</span></span>
+        </div>
+        <div class="nav-prefs">
+          <button type="button" id="theme-toggle" class="pref-button" aria-label="Appearance: Auto">
+            <svg class="pref-icon icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+            <svg class="pref-icon icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z"/></svg>
+            <span id="theme-label" data-i18n="theme.auto">Auto</span>
+          </button>
+          <label class="language-picker" for="language">
+            <span class="sr-only" data-i18n="language.label">Language</span>
+            <select id="language">
+              <option value="en" data-i18n="language.en">English</option>
+              <option value="zh" data-i18n="language.zh">Chinese</option>
+            </select>
+          </label>
+        </div>
+        <div class="local-note">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span class="local-copy"><span data-i18n="local.note">Local only</span> <span id="local-address" class="mono"></span></span>
+        </div>
       </div>
     </nav>
+
     <main class="main">
-      <header class="toolbar"><div><h1 id="page-title">Memories</h1><p id="page-subtitle"></p></div><div class="toolbar-actions" id="toolbar-actions"></div></header>
+      <header class="toolbar">
+        <div class="toolbar-heading">
+          <h1 id="page-title">Memories</h1>
+          <p id="page-subtitle"></p>
+        </div>
+        <div class="toolbar-actions" id="toolbar-actions"></div>
+      </header>
       <div id="auth-warning" class="auth-warning" hidden></div>
       <div id="collision" class="collision" hidden></div>
       <div id="flash" class="flash" role="status" aria-live="polite" hidden></div>

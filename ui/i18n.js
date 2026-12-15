@@ -6,6 +6,10 @@ export const en = {
   'nav.label': 'Main navigation',
   'nav.memories': 'Memories', 'nav.handoffs': 'Handoffs', 'nav.pending': 'Review', 'nav.presence': 'Active agents', 'nav.history': 'File history',
   'local.note': 'Local only', 'language.label': 'Language', 'language.en': 'English', 'language.zh': '中文',
+  'theme.label': 'Appearance', 'theme.aria': 'Appearance: {mode}', 'theme.auto': 'Auto', 'theme.light': 'Light', 'theme.dark': 'Dark',
+  'shortcut.search': 'Search', 'shortcut.navigate': 'Step',
+  'handoff.sectionDone': 'Done', 'handoff.sectionPending': 'Unfinished', 'handoff.sectionNext': 'Next',
+  'presence.live': 'Active', 'presence.count': '{count} active agents', 'history.count': '{count} recorded changes',
   'type.pitfall': 'Pitfall', 'type.solution': 'Solution', 'type.decision': 'Decision', 'type.progress': 'Progress', 'type.fact': 'Fact', 'type.preference': 'Preference', 'type.handoff': 'Handoff', 'type.note': 'Note',
   'common.unknown': 'Unknown', 'common.untitled': 'Untitled', 'common.noBody': '(No content)', 'common.retry': 'Retry', 'common.cancel': 'Cancel', 'common.undo': 'Undo', 'common.dismiss': 'Dismiss', 'common.loading': 'Loading…',
   'common.source': 'Source', 'common.review': 'Review', 'common.id': 'ID', 'common.repo': 'Repository', 'common.time': 'Time',
@@ -42,6 +46,10 @@ export const zh = {
   'app.title': 'agentmem · 本机记忆库', 'app.tagline': '本机记忆库', 'nav.label': '主导航',
   'nav.memories': '记忆', 'nav.handoffs': '交接点', 'nav.pending': '待审', 'nav.presence': '在线', 'nav.history': '修改历史',
   'local.note': '只在本机', 'language.label': '界面语言', 'language.en': 'English', 'language.zh': '中文',
+  'theme.label': '外观主题', 'theme.aria': '外观主题：{mode}', 'theme.auto': '跟随系统', 'theme.light': '浅色', 'theme.dark': '深色',
+  'shortcut.search': '搜索', 'shortcut.navigate': '切换',
+  'handoff.sectionDone': '已完成', 'handoff.sectionPending': '待完成', 'handoff.sectionNext': '下一步',
+  'presence.live': '在线', 'presence.count': '当前 {count} 个活跃 agent', 'history.count': '共 {count} 条修改记录',
   'type.pitfall': '踩坑', 'type.solution': '方案', 'type.decision': '决定', 'type.progress': '进展', 'type.fact': '事实', 'type.preference': '偏好', 'type.handoff': '交接点', 'type.note': '笔记',
   'common.unknown': '未知', 'common.untitled': '无标题', 'common.noBody': '（无正文）', 'common.retry': '重试', 'common.cancel': '取消', 'common.undo': '撤销', 'common.dismiss': '关闭提示', 'common.loading': '加载中…',
   'common.source': '来源', 'common.review': '审核', 'common.id': '编号', 'common.repo': '仓库', 'common.time': '时间',
@@ -93,9 +101,29 @@ export function t(key, params = {}, language = 'en') {
 /** 把 language 变为浏览器格式化器使用的地区标识；返回固定地区，忽略系统语言。 */
 export function locale(language) { return normalizeLanguage(language) === 'zh' ? 'zh-CN' : 'en'; }
 
+const MAX_DATE_MS = 8.64e15;
+
+function parseTimestamp(value) {
+  let ts = NaN;
+  if (typeof value === 'number') ts = value;
+  else if (typeof value === 'string') {
+    const raw = value.trim();
+    if (/^\d+$/.test(raw)) {
+      if (raw.length !== 13) return NaN;
+      ts = Number(raw);
+    } else {
+      ts = Date.parse(raw);
+    }
+  } else {
+    return NaN;
+  }
+  if (!Number.isFinite(ts) || Math.abs(ts) > MAX_DATE_MS) return NaN;
+  return Number.isNaN(new Date(ts).getTime()) ? NaN : ts;
+}
+
 /** 将记录时间 value 按 language 和比对时刻 now 格式化；返回相对时间或本地日期，无效时间保持原文。 */
 export function relativeTime(value, language = 'en', now = Date.now()) {
-  const ts = Date.parse(value);
+  const ts = parseTimestamp(value);
   if (!Number.isFinite(ts)) return String(value ?? '');
   const minutes = Math.floor((now - ts) / 60000);
   const rtf = new Intl.RelativeTimeFormat(locale(language), { numeric: 'auto' });
@@ -108,7 +136,7 @@ export function relativeTime(value, language = 'en', now = Date.now()) {
 
 /** 按 language 显示业务时间 value；includeTime 表示采集启用时间需要时分，返回本地日期文本。 */
 export function formatDate(value, language = 'en', includeTime = false) {
-  const ts = Date.parse(value);
+  const ts = parseTimestamp(value);
   if (!Number.isFinite(ts)) return String(value ?? '');
   return new Intl.DateTimeFormat(locale(language), { year: 'numeric', month: 'short', day: 'numeric', ...(includeTime ? { hour: '2-digit', minute: '2-digit', hour12: false } : {}) }).format(ts);
 }
