@@ -99,7 +99,7 @@ function relative(value) { return relativeTime(value, language); }
 function agentNode(agent) {
   const name = text(agent) || t('common.unknown');
   const box = el('span', 'agent');
-  put(box, el('span', `agent-dot ${['claude', 'codex', 'dsh', 'kimi'].includes(name.toLowerCase()) ? name.toLowerCase() : 'other'}`), span(name));
+  put(box, el('span', `agent-dot ${['claude', 'codex', 'dsh', 'kimi', 'antigravity'].includes(name.toLowerCase()) ? name.toLowerCase() : 'other'}`), span(name));
   return box;
 }
 /** 把业务元信息 entries 构造成定义列表；每项含名称、值、是否等宽，返回详情区节点。 */
