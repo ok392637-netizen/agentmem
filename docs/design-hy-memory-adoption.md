@@ -23,7 +23,7 @@ Hy Memory 把记忆分成 `chat` / `working` / `coding` 三条链路：
 - working：任务目标、做法、阶段结果、可复用经验；
 - coding：软件工程事实 + 经验 + 代码版本演进链。
 
-agentmem 现在只有 `type=pitfall|decision|solution|progress|note` 和 tags，所有项目、所有任务共用一个检索池。结果是通用规则容易反复压过具体项目经验，当前数据已经验证：最近审计中 40 条被确认记忆里，少数高度重复的通用规则占据了超过半数的确认次数。
+agentmem 现在只有 `type=pitfall|decision|solution|progress|note` 和 tags，所有项目、所有任务共用一个检索池。结果是通用规则容易反复压过具体项目经验，早期审计已经验证：少数高度重复的通用规则占据了超过半数的确认次数。
 
 **建议**：给记忆增加 `scene`，但保留现有 `type`：
 
@@ -138,10 +138,10 @@ Hy Memory 不是只靠向量：它有场景路由、混合检索、事实层主�
 
 建议按顺序加：
 
-1. **范围过滤**：先按 `workspace/repo`、`branch`、`scene` 过滤，再做 RRF/精排。早期抽样中绝大多数历史记忆没有 cwd，跨项目串味是结构性问题。
+1. **范围过滤**：先按 `workspace/repo`、`branch`、`scene` 过滤，再做 RRF/精排。早期抽样中绝大多数历史记忆没有 `cwd`，跨项目串味是结构性问题。
 2. **状态过滤**：默认排除 `superseded`、`conflict`、已 forget；`active` 才参与注入。
 3. **search_keys 索引**：把标题、正文、search_keys 一起做 FTS/embedding；解决“换个说法就召回不到”。
-4. **MMR/近重复抑制**：精排后做多样性选择，近似重复只保留一条；当前前两条 persona 规则重复就是实例。
+4. **MMR/近重复抑制**：精排后做多样性选择，近似重复只保留一条；高频重复通用规则霸榜就是典型实例。
 5. **预算控制**：保留现有“最多注入 2 条”，但每条带 `scene/scope/applies_when` 标签，便于模型判断是否适用。
 
 不建议现在上图数据库或每查询一次 LLM 场景判断；这会把 agentmem 从“8 秒 hook + 本地 SQLite”推向重服务。
