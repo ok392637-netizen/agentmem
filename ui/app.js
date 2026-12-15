@@ -419,7 +419,7 @@ function memoryRow(item, active, onClick, previewText = '') {
   const preview = previewText || (item.title && item.text ? snippetOf(item.text) : '');
   const meta = el('span', 'row-meta');
   const repoTail = pathTail(item.cwd || item.repo);
-  put(meta, agentNode(item.agent), repoTail ? span(repoTail, 'row-repo mono') : null);
+  put(meta, agentNode(item.agent), repoTail ? span(repoTail, 'row-repo mono') : null, item.muted ? span(t('memory.mutedBadge'), 'badge badge-muted') : null);
   put(main, head, span(titleText, 'row-title'), preview ? span(preview, 'row-preview') : null, meta);
   put(row, main);
   return row;
@@ -520,10 +520,9 @@ function renderMemoryDetail(host, item) {
   const titleEl = el('h2', 'detail-title', item.title || t('common.untitled'));
   const meta = el('div', 'detail-meta');
   const repoTail = pathTail(item.cwd || item.repo);
-  put(meta, typeBadge(item.type), agentNode(item.agent), repoTail ? span(repoTail, 'meta-pill mono') : null, span(relative(item.ts), 'meta-time mono'));
+  put(meta, typeBadge(item.type), item.muted ? span(t('memory.mutedBadge'), 'badge badge-muted') : null, agentNode(item.agent), repoTail ? span(repoTail, 'meta-pill mono') : null, span(relative(item.ts), 'meta-time mono'));
   put(header, titleEl, meta);
   host.append(header);
-
   if (state.mode === 'edit') { renderMemoryForm(host, item); return; }
   if (state.mode === 'forget') { renderForgetForm(host, item); return; }
 
@@ -545,8 +544,12 @@ function renderMemoryDetail(host, item) {
 
   const actions = el('div', 'button-row detail-actions');
   const leftActions = el('div', 'button-group');
+  const muteButton = item.muted
+    ? button(t('memory.unmute'), () => perform('/api/unmute', { id: item.id }, () => setFlash('flash.unmuted', { path: '/api/mute', body: { id: item.id }, after: () => setFlash('flash.muted', null) })), 'button')
+    : button(t('memory.mute'), () => perform('/api/mute', { id: item.id }, () => setFlash('flash.muted', { path: '/api/unmute', body: { id: item.id }, after: () => setFlash('flash.unmuted', null) })), 'button');
   put(leftActions,
     button(t('memory.edit'), () => { state.mode = 'edit'; renderMemories(state.cache.memories); }, 'button'),
+    muteButton,
     button(t('memory.copyId'), () => navigator.clipboard.writeText(text(item.id)).then(() => setFlash('memory.copied', null)).catch(() => setFlash('memory.copyFailed', null)), 'button button-ghost'));
   put(actions, leftActions, button(t('memory.forget'), () => { state.mode = 'forget'; renderMemories(state.cache.memories); }, 'button subtle-danger'));
   host.append(actions);
@@ -562,7 +565,7 @@ function renderMemoryForm(host, item) {
   const choices = Object.entries(typeNames()).map(([value, label]) => [value, label]);
   if (item?.type && !typeNames()[item.type]) choices.push([item.type, Object.hasOwn(en, 'type.' + item.type) ? t('type.' + item.type) : item.type]);
   const type = select(t('form.type'), choices, draft.values.type, (value) => { draft.values.type = value; });
-  put(form, title.wrap, body.wrap, tags.wrap, type, el('p', 'form-note', item ? t('form.editNote') : t('form.addNote')));
+  put(form, title.wrap, body.wrap, tags.wrap, type, el('p', 'form-note', item ? (item.muted ? t('form.editNoteMuted') : t('form.editNote')) : t('form.addNote')));
   const actions = el('div', 'button-row');
   put(actions, button(item ? t('form.save') : t('memory.add'), () => form.requestSubmit(), 'button-primary'), button(t('common.cancel'), () => { discardDraft(draft); renderMemories(state.cache.memories || { items: [] }); }));
   form.append(actions);
@@ -575,12 +578,13 @@ function renderMemoryForm(host, item) {
       tags: tags.input.value.split(',').map((part) => part.trim()).filter(Boolean),
     };
     const oldId = item?.id;
+    const wasMuted = Boolean(item?.muted);
     submitDraft(draft, item ? '/api/edit' : '/api/add', item ? { id: oldId, ...fields } : fields, (result) => {
       discardDraft(draft);
       const view = state.page === 'memories' ? state : state.views.get('memories');
       if (view && !view.mode) view.selectedId = text(result.record?.id);
       if (item) {
-        setFlash('flash.saved', {
+        setFlash(wasMuted ? 'flash.savedMuted' : 'flash.saved', {
           path: '/api/undo-edit',
           body: { id: result.record?.id, previousId: result.previousId || oldId },
           after: (undo) => { state.selectedId = text(undo.record?.id); setFlash('flash.editUndone', null); },
@@ -601,14 +605,15 @@ function renderMemoryForm(host, item) {
 function renderForgetForm(host, item) {
   const draft = formDraft('forget', item, { reason: '' });
   const box = el('div', 'danger-box');
-  put(box, el('strong', '', t(state.page === 'handoffs' ? 'forget.handoff' : 'forget.memory')), el('p', '', t('forget.note')));
+  const wasMuted = Boolean(item?.muted && state.page === 'memories');
+  put(box, el('strong', '', t(state.page === 'handoffs' ? 'forget.handoff' : 'forget.memory')), el('p', '', t('forget.note')), wasMuted ? el('p', 'form-note', t('forget.mutedNote')) : null);
   const reason = field(t('forget.reason'), draft.values.reason, (value) => { draft.values.reason = value; });
   box.append(reason.wrap);
   const actions = el('div', 'button-row');
   put(actions,
     button(t('forget.confirm'), () => submitDraft(draft, '/api/forget', { id: item.id, reason: reason.input.value }, () => {
       discardDraft(draft);
-      setFlash('flash.forgotten', {
+      setFlash(wasMuted ? 'flash.forgottenMuted' : 'flash.forgotten', {
         path: '/api/restore',
         body: { id: item.id },
         after: (result) => { state.selectedId = text(result.record?.id); setFlash('flash.restored', null); },

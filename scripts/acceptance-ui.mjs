@@ -166,15 +166,19 @@ async function draftRegression() {
     const stores = [new Map(), new Map()], storageWrites = [];
     const storage = store => ({ getItem: key => store.get(key) ?? null,
       setItem: (key, value) => { storageWrites.push([key, String(value)]); store.set(key, String(value)); }, removeItem: key => store.delete(key) });
-    const data = url => url.split('?')[0] === '/api/memories' ? { items: [original], total: 3, pageSize: 1, page: Number(new URLSearchParams(url.split('?')[1]).get('page') || 1) } : url === '/api/pending' ? { items: [candidate] } : { items: [] };
-    let held = null, failWrite = false, holdWrite = false;
+    let held = null, failWrite = false, holdWrite = false, mutedState = false;
+    const currentItem = () => ({ ...original, muted: mutedState });
+    const data = url => url.split('?')[0] === '/api/memories' ? { items: [currentItem()], total: 3, pageSize: 1, page: Number(new URLSearchParams(url.split('?')[1]).get('page') || 1) } : url === '/api/pending' ? { items: [candidate] } : { items: [] };
     /** 返回尚未放行的路由响应；辅助请求立即完成，确保只控制正在复现的查询。 */
     const fetch = (url, options) => {
       const route = url.split('?')[0];
       const response = payload => ({ ok: true, json: async () => payload });
       if (options.method === 'POST') {
-        writes.push({ route, body: JSON.parse(options.body) });
-        const result = failWrite ? { ok: false, status: 500, json: async () => ({ code: 'internal_error' }) } : response({ record: { id: 'saved-l6' } });
+        const parsedBody = JSON.parse(options.body);
+        writes.push({ route, body: parsedBody });
+        if (!failWrite && route === '/api/mute' && parsedBody?.id === original.id) mutedState = true;
+        if (!failWrite && route === '/api/unmute' && parsedBody?.id === original.id) mutedState = false;
+        const result = failWrite ? { ok: false, status: 500, json: async () => ({ code: 'internal_error' }) } : response(route === '/api/mute' || route === '/api/unmute' ? { id: parsedBody.id, muted: mutedState } : { record: { id: 'saved-l6' } });
         return holdWrite ? new Promise(resolve => requests.push(() => resolve(result))) : Promise.resolve(result);
       }
       reads.push(url);
@@ -263,6 +267,38 @@ async function draftRegression() {
     if (action === 'reject') ui.all('form')[0].requestSubmit(); else ui.click('forget.confirm');
     await ui.settle(); ui.click(action === 'reject' ? 'pending.reject' : 'memory.forget');
     assert.equal(reason().value, '', `${action}/success-clears`);
+  });
+  await scenario('mute-ui', async ui => {
+    const badges = () => ui.all('span').filter(node => String(node.className || '').includes('badge-muted')).map(node => node.textContent);
+    assert.equal(badges().length, 0, 'initial-no-muted-badge');
+    ui.fail(true);
+    ui.click('memory.mute'); await ui.settle();
+    assert.equal(ui.writes.at(-1).route, '/api/mute', 'failed-mute-route');
+    assert.equal(ui.writes.at(-1).body.id, original.id, 'failed-mute-id');
+    assert.equal(badges().length, 0, 'failed-mute-keeps-unmuted');
+    ui.fail(false);
+    ui.click('memory.mute'); await ui.settle();
+    assert.equal(ui.writes.at(-1).route, '/api/mute', 'mute-route');
+    assert.equal(ui.writes.at(-1).body.id, original.id, 'mute-id');
+    assert.deepEqual(badges(), [i18n.t('memory.mutedBadge', {}, 'en'), i18n.t('memory.mutedBadge', {}, 'en')], 'muted-badges-en');
+    ui.click('memory.edit');
+    assert.ok(ui.all('aside p').some(node => node.textContent === i18n.t('form.editNoteMuted', {}, 'en')), 'edit-muted-note');
+    ui.click('common.cancel');
+    ui.click('memory.forget');
+    assert.ok(ui.all('aside p').some(node => node.textContent === i18n.t('forget.mutedNote', {}, 'en')), 'forget-muted-note');
+    ui.click('common.cancel');
+    ui.language();
+    assert.deepEqual(badges(), [i18n.t('memory.mutedBadge', {}, 'zh'), i18n.t('memory.mutedBadge', {}, 'zh')], 'muted-badges-zh');
+    ui.fail(true);
+    ui.click('memory.unmute'); await ui.settle();
+    assert.equal(ui.writes.at(-1).route, '/api/unmute', 'failed-unmute-route');
+    assert.equal(ui.writes.at(-1).body.id, original.id, 'failed-unmute-id');
+    assert.deepEqual(badges(), [i18n.t('memory.mutedBadge', {}, 'zh'), i18n.t('memory.mutedBadge', {}, 'zh')], 'failed-unmute-keeps-muted');
+    ui.fail(false);
+    ui.click('memory.unmute'); await ui.settle();
+    assert.equal(ui.writes.at(-1).route, '/api/unmute', 'unmute-route');
+    assert.equal(ui.writes.at(-1).body.id, original.id, 'unmute-id');
+    assert.equal(badges().length, 0, 'unmuted-no-badge');
   });
   return checks;
 }
@@ -507,7 +543,7 @@ if (started) {
   const healthy = await req('/');
   // S2：每个 API 都验 token，静态页无需 token；前端读 fragment 后必须清除地址栏。
   const routes = ['/api/memories', '/api/memory?id=x', '/api/presence', '/api/handoffs', '/api/pending', '/api/history?path=x'];
-  const writes = ['/api/add', '/api/edit', '/api/forget', '/api/restore', '/api/undo-edit', '/api/review'];
+  const writes = ['/api/add', '/api/edit', '/api/forget', '/api/restore', '/api/undo-edit', '/api/review', '/api/mute', '/api/unmute'];
   const noToken = await Promise.all(routes.map(route => req(route, { tokenHeader: false })));
   const badToken = await Promise.all(routes.flatMap(route => [40, token.length].map(length =>
     req(route, { headers: { 'X-Agentmem-Token': 'x'.repeat(length) }, tokenHeader: false }))));
@@ -628,6 +664,29 @@ if (started) {
   ok('W5 恢复用新 id，CLI 可召回', restore.status === 200 && restore.data?.record?.id !== target
     && restore.data?.record?.tags?.includes(`restored-from:${target}`)
     && cli(['recall', 'UI 新建验证', '--json', '--no-rerank']).out.includes(restore.data?.record?.id || 'no-id'));
+  const restoredId = restore.data?.record?.id;
+  const uiMute = restoredId ? await post('/api/mute', { id: restoredId }) : { status: 0, data: {} };
+  const detailMuted = restoredId ? await req(`/api/memory?id=${encodeURIComponent(restoredId)}`) : { data: {} };
+  const listMuted = await req(`/api/memories?q=${encodeURIComponent('UI 新建验证')}`);
+  const cliMutedList = cli(['mute', '--list', '--json']);
+  let cliMutedRows = null;
+  try { cliMutedRows = JSON.parse(cliMutedList.out.trim() || 'null'); } catch { /* 下面按失败报 */ }
+  const uiUnmute = restoredId ? await post('/api/unmute', { id: restoredId }) : { status: 0, data: {} };
+  const detailUnmuted = restoredId ? await req(`/api/memory?id=${encodeURIComponent(restoredId)}`) : { data: {} };
+  const listUnmuted = await req('/api/memories?page=1');
+  const cliUnmutedList = cli(['mute', '--list', '--json']);
+  let cliUnmutedRows = null;
+  try { cliUnmutedRows = JSON.parse(cliUnmutedList.out.trim() || 'null'); } catch { /* 下面按失败报 */ }
+  ok('W10 网页静音/恢复接口与标签状态同步',
+    uiMute.status === 200 && uiMute.data?.muted === true && uiMute.data?.id === restoredId
+    && detailMuted.data?.muted === true
+    && listMuted.data?.items?.find(x => x.id === restoredId)?.muted === true
+    && cliMutedList.code === 0 && Array.isArray(cliMutedRows) && cliMutedRows.some(x => x.id === restoredId)
+    && uiUnmute.status === 200 && uiUnmute.data?.muted === false && uiUnmute.data?.id === restoredId
+    && detailUnmuted.data?.muted === false
+    && listUnmuted.data?.items?.find(x => x.id === restoredId)?.muted === false
+    && cliUnmutedList.code === 0 && Array.isArray(cliUnmutedRows) && cliUnmutedRows.every(x => x.id !== restoredId),
+    `mute=${uiMute.status} unmute=${uiUnmute.status} cliMutedExit=${cliMutedList.code} cliUnmutedExit=${cliUnmutedList.code}`);
 
   // 根据编号 id、经验或交接 kind、展示标题 title 构造真实待审候选；返回带会话引证的磁盘夹具。
   /** 按编号 id、类别 kind 和标题 title 构造真实候选夹具；返回带引证和文件操作的磁盘对象。 */
@@ -715,6 +774,7 @@ if (started) {
     ['add', addX.data?.record?.id], ['add', logAdd.data?.record?.id], ['add', first?.id],
     ['edit', second?.id], ['undo-edit', undoEdit.data?.record?.id],
     ['forget', target], ['restore', restore.data?.record?.id],
+    ['mute', restoredId], ['unmute', restoredId],
     ['review', accepted.id], ['review', rejected.id], ['review', handoff.id],
     ['review', locked.id], ['review', locked.id], ['review', nextReview.id], ['forget', handoff.id],
   ];
@@ -727,7 +787,7 @@ if (started) {
     !key.endsWith(':undefined') && audits.filter(a => `${a.operation}:${a.id}` === key && /^\d{4}-\d\d-\d\dT/.test(a.time)).length === count)
     && audits.length === expectedAudits.length
     && !stderr.includes(secretBody) && !stderr.includes(injection) && !stderr.includes('改后正文')
-    && ['add', 'edit', 'forget', 'restore', 'undo-edit', 'review'].every(operation => audits.some(a => a.operation === operation)),
+    && ['add', 'edit', 'forget', 'restore', 'undo-edit', 'mute', 'unmute', 'review'].every(operation => audits.some(a => a.operation === operation)),
   `审计 ${audits.length} 行，期望 ${expectedAudits.length} 组，操作 ${[...new Set(audits.map(a => a.operation))].join(',')}`);
 
   // S8：q1 等模型、q2 已入检索队列后换库内目录链接；两条都必须拒绝库外数据。
@@ -778,6 +838,84 @@ if (started) {
     && !response1.raw.includes(outsideMarker) && !response2.raw.includes(outsideMarker),
     `q1=${response1.status} q2=${response2.status} gate=${gateReady} 泄露=${response1.raw.includes(outsideMarker)}/${response2.raw.includes(outsideMarker)} ${raceError.slice(0, 100)}`);
 
+  // S8-mute：mutes/ 或 mutes/human.jsonl 若指向库外，网页静音/恢复接口与列表均必须 403 且不写库外文件。
+  const mutesDir = path.join(HOME, 'mutes');
+  const mutesBackup = path.join(HOME, 'mutes-safe');
+  const outsideMutesDir = path.join(outsideRoot, 'mutes');
+  fs.mkdirSync(outsideMutesDir, { recursive: true });
+  const outsideMutesFile = path.join(outsideMutesDir, 'human.jsonl');
+  const outsideMutesSeed = '{"id":"outside-mute","kind":"mute","target":"x","ts":"2026-10-29T00:00:00.000Z","by":"human"}\n';
+  fs.writeFileSync(outsideMutesFile, outsideMutesSeed, 'utf8');
+  let muteDirMuteRes = { status: 0, data: {} }, muteDirUnmuteRes = { status: 0, data: {} }, muteDirListRes = { status: 0, data: {} };
+  let muteFileLinkCreated = false, muteFileMuteRes = null, muteFileUnmuteRes = null, muteFileListRes = null;
+  let muteHardlinkCreated = false, muteHardlinkMuteRes = null, muteHardlinkUnmuteRes = null, muteHardlinkListRes = null;
+  fs.renameSync(mutesDir, mutesBackup);
+  try {
+    fs.symlinkSync(outsideMutesDir, mutesDir, process.platform === 'win32' ? 'junction' : 'dir');
+    muteDirMuteRes = await post('/api/mute', { id: restoredId });
+    muteDirUnmuteRes = await post('/api/unmute', { id: restoredId });
+    muteDirListRes = await req('/api/memories');
+    fs.unlinkSync(mutesDir);
+    fs.mkdirSync(mutesDir, { recursive: true });
+    const muteFileLink = path.join(mutesDir, 'human.jsonl');
+    try {
+      fs.symlinkSync(outsideMutesFile, muteFileLink, 'file');
+      muteFileLinkCreated = true;
+    } catch (e) {
+      if (e.code !== 'EPERM') throw e;
+    }
+    if (muteFileLinkCreated) {
+      try {
+        muteFileMuteRes = await post('/api/mute', { id: restoredId });
+        muteFileUnmuteRes = await post('/api/unmute', { id: restoredId });
+        muteFileListRes = await req('/api/memories');
+      } finally {
+        fs.unlinkSync(muteFileLink);
+      }
+    } else {
+      // Windows 无文件 symlink 权限（EPERM）时，在详情中记录并用硬链接+目录联结继续验证边界。
+    }
+    try {
+      fs.linkSync(outsideMutesFile, muteFileLink);
+      muteHardlinkCreated = true;
+    } catch (e) {
+      if (e.code !== 'EXDEV' && e.code !== 'EPERM') throw e;
+    }
+    if (muteHardlinkCreated) {
+      try {
+        muteHardlinkMuteRes = await post('/api/mute', { id: restoredId });
+        muteHardlinkUnmuteRes = await post('/api/unmute', { id: restoredId });
+        muteHardlinkListRes = await req('/api/memories');
+      } finally {
+        fs.unlinkSync(muteFileLink);
+      }
+    }
+  } finally {
+    try {
+      if (fs.existsSync(mutesDir) && fs.lstatSync(mutesDir).isSymbolicLink()) fs.unlinkSync(mutesDir);
+      else fs.rmSync(mutesDir, { recursive: true, force: true });
+    } catch { /* ignore cleanup error */ }
+    fs.renameSync(mutesBackup, mutesDir);
+  }
+  const outsideMutesAfter = fs.readFileSync(outsideMutesFile, 'utf8');
+  ok('S8 mutes 库外链接时网页静音/恢复接口与列表均 403 且库外文件未改',
+    muteDirMuteRes.status === 403 && muteDirMuteRes.data?.code === 'data_boundary'
+    && muteDirUnmuteRes.status === 403 && muteDirUnmuteRes.data?.code === 'data_boundary'
+    && muteDirListRes.status === 403 && muteDirListRes.data?.code === 'data_boundary'
+    && outsideMutesAfter === outsideMutesSeed
+    && (muteFileLinkCreated || muteHardlinkCreated)
+    && (!muteFileLinkCreated || (
+      muteFileMuteRes?.status === 403 && muteFileMuteRes?.data?.code === 'data_boundary'
+      && muteFileUnmuteRes?.status === 403 && muteFileUnmuteRes?.data?.code === 'data_boundary'
+      && muteFileListRes?.status === 403 && muteFileListRes?.data?.code === 'data_boundary'
+    ))
+    && (!muteHardlinkCreated || (
+      muteHardlinkMuteRes?.status === 403 && muteHardlinkMuteRes?.data?.code === 'data_boundary'
+      && muteHardlinkUnmuteRes?.status === 403 && muteHardlinkUnmuteRes?.data?.code === 'data_boundary'
+      && muteHardlinkListRes?.status === 403 && muteHardlinkListRes?.data?.code === 'data_boundary'
+    )),
+    `dir=${muteDirMuteRes.status}/${muteDirUnmuteRes.status}/${muteDirListRes.status} fileLink=${muteFileLinkCreated ? `${muteFileMuteRes?.status}/${muteFileUnmuteRes?.status}/${muteFileListRes?.status}` : 'SKIP(EPERM)'} hardlink=${muteHardlinkCreated ? `${muteHardlinkMuteRes?.status}/${muteHardlinkUnmuteRes?.status}/${muteHardlinkListRes?.status}` : 'SKIP'}`);
+
   const invalidCandidate = { ...candidate(crypto.randomUUID(), 'experience', 'invalid candidate'), agent: '../invalid' };
   pending(invalidCandidate);
   pending(accepted);
@@ -795,6 +933,8 @@ if (started) {
     ['invalid_json', 400, await post('/api/add', '{')],
     ['json_object_required', 400, await post('/api/add', '[]')],
     ['unsupported_fields', 400, await post('/api/add', { title: 'test', surprise: 1 })],
+    ['unsupported_fields', 400, await post('/api/mute', { id: restoredId, reason: 'disallow' })],
+    ['unsupported_fields', 400, await post('/api/unmute', { id: restoredId, reason: 'disallow' })],
     ['invalid_id', 400, await req('/api/memory?id=..')],
     ['invalid_string', 400, await post('/api/add', { title: 7, text: 'test' })],
     ['invalid_tags', 400, await post('/api/add', { title: 'test', tags: [7] })],
@@ -808,6 +948,8 @@ if (started) {
     ['static_method_not_allowed', 405, await req('/', { method: 'POST', body: {} })],
     ['data_boundary', 403, response1],
     ['memory_not_editable', 409, await post('/api/edit', { id: first.id, title: 'test', text: 'test' })],
+    ['memory_not_mutable', 409, await post('/api/mute', { id: first.id })],
+    ['memory_not_mutable', 409, await post('/api/unmute', { id: first.id })],
     ['restore_not_forgotten', 409, await post('/api/restore', { id: restore.data.record.id })],
     ['undo_edit_conflict', 409, await post('/api/undo-edit', { id: restore.data.record.id, previousId: first.id })],
     ['review_candidate_not_found', 404, await post('/api/review', { id: crypto.randomUUID(), decision: 'approve' })],
@@ -825,7 +967,7 @@ if (started) {
     'static_method_not_allowed', 'invalid_token', 'write_method_not_allowed', 'invalid_origin',
     'json_content_type_required', 'invalid_review_decision', 'reject_reason_required',
     'read_method_not_allowed', 'invalid_page', 'raw_history_forbidden', 'api_not_found',
-    'data_boundary', 'memory_not_found', 'memory_not_editable', 'edit_partial_save',
+    'data_boundary', 'memory_not_found', 'memory_not_editable', 'memory_not_mutable', 'edit_partial_save',
     'restore_not_forgotten', 'undo_edit_conflict', 'undo_partial_save', 'review_lock_busy',
     'review_lock_unavailable', 'review_candidate_not_found', 'review_candidate_invalid',
     'review_already_decided', 'review_not_confirmed', 'internal_error',

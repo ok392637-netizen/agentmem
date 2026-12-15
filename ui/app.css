@@ -1116,6 +1116,7 @@ kbd {
 .badge-preference { background: var(--type-preference-bg); color: var(--type-preference-fg); }
 .badge-handoff { background: var(--type-handoff-bg); color: var(--type-handoff-fg); }
 .badge-note { background: var(--type-note-bg); color: var(--type-note-fg); }
+.badge-muted { background: var(--warn-bg); color: var(--warn); border: 1px solid var(--warn-border); }
 
 /* Agent Attribution Dots */
 .agent {

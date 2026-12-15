@@ -374,6 +374,66 @@ try {
     && !sigNewIds.has(idEditOrig) && !sigNewIds.has(idRestoreOrig)
     && hookNewIds.out.includes('新编号继承规则验证'),
     `undone=${undoneId} restored=${restoredId} injected=${JSON.stringify([...sigNewIds])}`);
+
+  // ---------------------------------------------------------------- M11: flywheel --report 尝试注入最多记忆与静音标注
+  const H7 = newHome('agentmem-mute-flywheel-');
+  const idFlyMuted = addMem(H7, '高频噪声静音记忆', '将被静音并出现在尝试注入最多榜单中。');
+  const idFlyOpen = addMem(H7, '高频正常记忆', '保持未静音并出现在尝试注入最多榜单中。');
+  fs.mkdirSync(path.join(H7, 'signals'), { recursive: true });
+  fs.writeFileSync(path.join(H7, 'signals', 'claude.jsonl'), [
+    JSON.stringify({ kind: 'inject_attempt', session: 'mf1', memory: idFlyMuted, rr: 4.5, rank: 1, ts: '2026-10-29T01:00:00.000Z' }),
+    JSON.stringify({ kind: 'inject_attempt', session: 'mf2', memory: idFlyMuted, rr: 4.4, rank: 1, ts: '2026-10-29T02:00:00.000Z' }),
+    JSON.stringify({ kind: 'inject_attempt', session: 'mf3', memory: idFlyMuted, rr: 4.3, rank: 1, ts: '2026-10-29T03:00:00.000Z' }),
+    JSON.stringify({ kind: 'inject_attempt', session: 'mf4', memory: idFlyOpen, rr: 4.1, rank: 1, ts: '2026-10-29T04:00:00.000Z' }),
+    JSON.stringify({ kind: 'inject_attempt', session: 'mf5', memory: idFlyOpen, rr: 4.0, rank: 1, ts: '2026-10-29T05:00:00.000Z' }),
+    JSON.stringify({ kind: 'inject_confirmed', session: 'mf1', memory: idFlyMuted, attemptTs: '2026-10-29T01:00:00.000Z', ts: '2026-10-29T01:01:00.000Z' }),
+    JSON.stringify({ kind: 'inject_confirmed', session: 'mf4', memory: idFlyOpen, attemptTs: '2026-10-29T04:00:00.000Z', ts: '2026-10-29T04:01:00.000Z' }),
+    JSON.stringify({ kind: 'inject_confirmed', session: 'mf5', memory: idFlyOpen, attemptTs: '2026-10-29T05:00:00.000Z', ts: '2026-10-29T05:01:00.000Z' }),
+  ].join('\n') + '\n', 'utf8');
+  memo(H7, ['mute', idFlyMuted]);
+  const snapshotDir = (dir) => {
+    const out = [];
+    const walk = (cur, base) => {
+      for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const rel = base ? `${base}/${ent.name}` : ent.name;
+        const full = path.join(cur, ent.name);
+        if (ent.isDirectory()) { out.push(['dir', rel]); walk(full, rel); }
+        else out.push(['file', rel, fs.readFileSync(full, 'utf8')]);
+      }
+    };
+    walk(dir, '');
+    return JSON.stringify(out);
+  };
+  const h7Before = snapshotDir(H7);
+  const flyJsonRes = memo(H7, ['flywheel', '--report', '--json']);
+  const h7AfterJson = snapshotDir(H7);
+  const flyTextRes = memo(H7, ['flywheel', '--report']);
+  const h7AfterText = snapshotDir(H7);
+  const flyJson = JSON.parse(flyJsonRes.out.trim().split('\n').pop() || '{}');
+  const flyLines = flyTextRes.out.split(/\r?\n/);
+  const flyConfHeadIdx = flyLines.indexOf('确认注入最多的记忆：');
+  const flyHeadIdx = flyLines.indexOf('尝试注入条次最多的记忆：');
+  const flyConfirmedLines = flyConfHeadIdx >= 0 && flyHeadIdx > flyConfHeadIdx
+    ? flyLines.slice(flyConfHeadIdx + 1, flyHeadIdx).filter((l) => l.trim())
+    : [];
+  const flyAttemptLines = flyHeadIdx >= 0 ? flyLines.slice(flyHeadIdx + 1).filter((l) => l.trim()) : [];
+  ok('M11 memo flywheel --report 展示尝试注入最多记忆及静音标记，不改确认榜单且保持只读',
+    flyJsonRes.status === 0 && flyTextRes.status === 0
+    && flyJson.topMemories?.length === 2
+    && flyJson.topMemories[0].id === idFlyOpen && flyJson.topMemories[0].count === 2
+    && flyJson.topMemories[1].id === idFlyMuted && flyJson.topMemories[1].count === 1
+    && flyJson.topAttemptMemories?.length === 2
+    && flyJson.topAttemptMemories[0].id === idFlyMuted && flyJson.topAttemptMemories[0].count === 3 && flyJson.topAttemptMemories[0].muted === true
+    && flyJson.topAttemptMemories[1].id === idFlyOpen && flyJson.topAttemptMemories[1].count === 2 && flyJson.topAttemptMemories[1].muted === false
+    && flyConfirmedLines.length === 2
+    && flyConfirmedLines[0].startsWith(`  1. ${idFlyOpen}`) && flyConfirmedLines[0].includes('2 次')
+    && flyConfirmedLines[1].startsWith(`  2. ${idFlyMuted}`) && flyConfirmedLines[1].includes('1 次')
+    && flyAttemptLines.length === 2
+    && flyAttemptLines[0].startsWith(`  1. ${idFlyMuted}`) && flyAttemptLines[0].includes('3 次') && flyAttemptLines[0].includes('[已静音]')
+    && flyAttemptLines[1].startsWith(`  2. ${idFlyOpen}`) && flyAttemptLines[1].includes('2 次') && !flyAttemptLines[1].includes('[已静音]')
+    && !fs.existsSync(path.join(H7, 'auto.log'))
+    && h7Before === h7AfterJson && h7Before === h7AfterText,
+    `topMemories=${JSON.stringify(flyJson.topMemories)} topAttempt=${JSON.stringify(flyJson.topAttemptMemories)} ro=${h7Before === h7AfterJson && h7Before === h7AfterText}`);
 } finally {
   for (const h of TEMP_HOMES) {
     try { fs.rmSync(h, { recursive: true, force: true }); } catch { /* ignore cleanup errors */ }

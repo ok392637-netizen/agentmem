@@ -653,6 +653,9 @@ ok('F7 memo flywheel --report --json：尝试/确认/确认率/前十/覆盖/时
   && report.confirmationRate === 0.6 && report.distinctMemories === 2
   && report.topMemories.length === 2 && report.topMemories[0].id === r1 && report.topMemories[0].count === 2
   && report.topMemories[0].title === '合成报告记忆甲'
+  && report.topAttemptMemories?.length === 2
+  && report.topAttemptMemories[0].id === r1 && report.topAttemptMemories[0].count === 3 && report.topAttemptMemories[0].muted === false
+  && report.topAttemptMemories[1].id === r2 && report.topAttemptMemories[1].count === 2 && report.topAttemptMemories[1].muted === false
   && report.timeRange.from === '2026-10-20T01:00:00.000Z' && report.timeRange.to === '2026-10-20T05:00:00.000Z'
   && report.badLines?.syntax === 0 && report.badLines?.fields === 0
   && /诊断/.test(report.note || ''),
@@ -697,6 +700,85 @@ ok('F13 report 过滤坏语法 / 坏字段 / 路径 memory / 无对应尝试确�
   `退出=${invalidReportRun.status}；报告=${JSON.stringify(invalidReport)}；`
   + `presence 未变=${JSON.stringify(beforePresence) === JSON.stringify(afterPresence)}`);
 
+// ---------------------------------------------------------------- F14 尝试注入榜单 + 静音标记 + 保持只读
+const ATTEMPT_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'agentmem-flywheel-attempts-'));
+fs.mkdirSync(path.join(ATTEMPT_HOME, 'signals'), { recursive: true });
+fs.mkdirSync(path.join(ATTEMPT_HOME, 'log'), { recursive: true });
+fs.mkdirSync(path.join(ATTEMPT_HOME, 'presence'), { recursive: true });
+const rNoise = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+fs.writeFileSync(path.join(ATTEMPT_HOME, 'log', 'claude.jsonl'), [
+  { id: r1, ts: '2026-10-19T00:00:00.000Z', agent: 'claude', type: 'note', title: '高频确认记忆', text: '用于验证确认榜单保持不变', tags: [] },
+  { id: r2, ts: '2026-10-19T00:00:00.000Z', agent: 'claude', type: 'note', title: '低频未确认记忆', text: '用于验证尝试榜单排序', tags: [] },
+  { id: rNoise, ts: '2026-10-19T00:00:00.000Z', agent: 'claude', type: 'note', title: '高频误注入噪声记忆', text: '尝试次数最多但确认较少', tags: [] },
+].map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+appendSignals('claude', [
+  { kind: 'inject_attempt', session: 'a1', memory: rNoise, rr: 4.5, rank: 1, ts: '2026-10-20T01:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a2', memory: rNoise, rr: 4.4, rank: 1, ts: '2026-10-20T02:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a3', memory: rNoise, rr: 4.3, rank: 1, ts: '2026-10-20T03:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a4', memory: rNoise, rr: 4.2, rank: 1, ts: '2026-10-20T04:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a5', memory: r1, rr: 4.1, rank: 1, ts: '2026-10-20T05:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a6', memory: r1, rr: 4.0, rank: 1, ts: '2026-10-20T06:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a7', memory: r1, rr: 3.9, rank: 1, ts: '2026-10-20T07:00:00.000Z' },
+  { kind: 'inject_attempt', session: 'a8', memory: r2, rr: 3.8, rank: 1, ts: '2026-10-20T08:00:00.000Z' },
+  { kind: 'inject_confirmed', session: 'a1', memory: rNoise, attemptTs: '2026-10-20T01:00:00.000Z', ts: '2026-10-20T01:01:00.000Z' },
+  { kind: 'inject_confirmed', session: 'a5', memory: r1, attemptTs: '2026-10-20T05:00:00.000Z', ts: '2026-10-20T05:01:00.000Z' },
+  { kind: 'inject_confirmed', session: 'a6', memory: r1, attemptTs: '2026-10-20T06:00:00.000Z', ts: '2026-10-20T06:01:00.000Z' },
+], ATTEMPT_HOME);
+const muteNoise = memo(['mute', rNoise], {}, ATTEMPT_HOME);
+const snapshotTree = (dir) => {
+  if (!fs.existsSync(dir)) return null;
+  const entries = [];
+  const walk = (cur, relBase) => {
+    for (const ent of fs.readdirSync(cur, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      const rel = relBase ? `${relBase}/${ent.name}` : ent.name;
+      const full = path.join(cur, ent.name);
+      if (ent.isDirectory()) {
+        entries.push({ type: 'dir', rel });
+        walk(full, rel);
+      } else {
+        entries.push({ type: 'file', rel, content: fs.readFileSync(full, 'utf8') });
+      }
+    }
+  };
+  walk(dir, '');
+  return JSON.stringify(entries);
+};
+const snapBefore = snapshotTree(ATTEMPT_HOME);
+const f14JsonRun = memo(['flywheel', '--report', '--json'], {}, ATTEMPT_HOME);
+const snapAfterJson = snapshotTree(ATTEMPT_HOME);
+const f14TextRun = memo(['flywheel', '--report'], {}, ATTEMPT_HOME);
+const snapAfterText = snapshotTree(ATTEMPT_HOME);
+let f14Json = null;
+try { f14Json = JSON.parse(f14JsonRun.out.trim().split('\n').pop()); } catch { /* 下面按失败报 */ }
+const f14TextLines = f14TextRun.out.split(/\r?\n/);
+const confirmedHeaderIdx = f14TextLines.indexOf('确认注入最多的记忆：');
+const attemptHeaderIdx = f14TextLines.indexOf('尝试注入条次最多的记忆：');
+const confirmedSection = confirmedHeaderIdx >= 0 && attemptHeaderIdx > confirmedHeaderIdx
+  ? f14TextLines.slice(confirmedHeaderIdx + 1, attemptHeaderIdx).filter((l) => l.trim())
+  : [];
+const attemptSection = attemptHeaderIdx >= 0
+  ? f14TextLines.slice(attemptHeaderIdx + 1).filter((l) => l.trim())
+  : [];
+ok('F14 report 新增尝试注入条次最多的记忆榜单（标静音状态，不改确认榜单且保持只读）',
+  muteNoise.status === 0 && f14JsonRun.status === 0 && f14TextRun.status === 0 && f14Json
+  && f14Json.topMemories.length === 2
+  && f14Json.topMemories[0].id === r1 && f14Json.topMemories[0].count === 2
+  && f14Json.topMemories[1].id === rNoise && f14Json.topMemories[1].count === 1
+  && f14Json.topAttemptMemories.length === 3
+  && f14Json.topAttemptMemories[0].id === rNoise && f14Json.topAttemptMemories[0].count === 4 && f14Json.topAttemptMemories[0].muted === true
+  && f14Json.topAttemptMemories[1].id === r1 && f14Json.topAttemptMemories[1].count === 3 && f14Json.topAttemptMemories[1].muted === false
+  && f14Json.topAttemptMemories[2].id === r2 && f14Json.topAttemptMemories[2].count === 1 && f14Json.topAttemptMemories[2].muted === false
+  && confirmedSection.length === 2
+  && confirmedSection[0].startsWith(`  1. ${r1}`) && confirmedSection[0].includes('2 次')
+  && confirmedSection[1].startsWith(`  2. ${rNoise}`) && confirmedSection[1].includes('1 次')
+  && attemptSection.length === 3
+  && attemptSection[0].startsWith(`  1. ${rNoise}`) && attemptSection[0].includes('4 次') && attemptSection[0].includes('[已静音]')
+  && attemptSection[1].startsWith(`  2. ${r1}`) && attemptSection[1].includes('3 次') && !attemptSection[1].includes('[已静音]')
+  && attemptSection[2].startsWith(`  3. ${r2}`) && attemptSection[2].includes('1 次') && !attemptSection[2].includes('[已静音]')
+  && !fs.existsSync(path.join(ATTEMPT_HOME, 'auto.log'))
+  && snapBefore === snapAfterJson && snapBefore === snapAfterText,
+  `mute=${muteNoise.status} confirmed=${confirmedSection.length} attempts=${attemptSection.length} ro=${snapBefore === snapAfterJson && snapBefore === snapAfterText}`);
+
 // ---------------------------------------------------------------- 延迟实测（只报数，不做闸）
 // 每次换一个会话，避免「每会话一次」的标记；提示和记忆不变，差异只来自信号写入。
 fs.rmSync(SIGNALS, { recursive: true, force: true });
@@ -714,6 +796,7 @@ if (results.every((r) => r.pass)) {
   fs.rmSync(REPORT_HOME, { recursive: true, force: true });
   fs.rmSync(MATCH_HOME, { recursive: true, force: true });
   fs.rmSync(INVALID_HOME, { recursive: true, force: true });
+  fs.rmSync(ATTEMPT_HOME, { recursive: true, force: true });
   fs.rmSync(F8_HOME, { recursive: true, force: true });
   fs.rmSync(F12_HOME, { recursive: true, force: true });
   for (const home of f12BadHomes) fs.rmSync(home, { recursive: true, force: true });
