@@ -7,6 +7,12 @@
   "bin": {
     "memo": "bin/memo.mjs"
   },
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "test:fast": "node scripts/run-tests.mjs --fast",
+    "test:all": "node scripts/run-tests.mjs",
+    "eval:shadow": "node scripts/eval-shadow.mjs"
+  },
   "dependencies": {
     "@huggingface/transformers": "^4.2.0",
     "acorn": "8.14.0",

@@ -28,17 +28,43 @@ const skippable = (payload) => Buffer.concat([Buffer.from([0x50, 0x2a, 0x4d, 0x1
 const withChecksum = (s) => zlib.zstdCompressSync(Buffer.from(s), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
 const texts = (r) => r.lines.map((l) => l.text);
 
-// ---- H1 真实的 dsh 会话：每个文件按帧读完、没有残尾和坏帧，事件的 seq 从头到尾连续不缺
-// seq 是 dsh 自己写的序号，和我们的切帧逻辑无关 —— 切错一帧、丢一行，seq 就会断。
-const dshRoot = path.join(os.homedir(), '.dsh', 'sessions');
-const files = [];
-(function walk(d) {
-  let es; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
-  for (const e of es) { const p = path.join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name === 'session.v3.jsonl.zstd') files.push(p); }
-})(dshRoot);
+// ---- H1 合成多帧 dsh 会话（默认，CI/干净环境稳定可复现）；若显式设 AGENTMEM_TEST_REAL_DSH=1 额外扫描本机 ~/.dsh/sessions
+// seq 是会话事件序号，和切帧逻辑无关 —— 切错一帧、丢一行，seq 就会断。
+function makeSyntheticDshSession(sessionId) {
+  const frame1 = zlib.zstdCompressSync(Buffer.from([
+    JSON.stringify({ type: 'session', id: sessionId, version: 3 }),
+    JSON.stringify({ seq: 1, type: 'user/message', data: { role: 'user', content: 'first synthetic prompt' } }),
+    JSON.stringify({ seq: 2, type: 'assistant/text', data: { text: 'first synthetic reply' } }),
+  ].join('\n') + '\n'));
+  const frame2 = zlib.zstdCompressSync(Buffer.from([
+    JSON.stringify({ seq: 3, type: 'tool/call', data: { name: 'edit', path: 'src/demo.mjs' } }),
+    JSON.stringify({ seq: 4, type: 'tool/result', data: { ok: true } }),
+    JSON.stringify({ seq: 5, type: 'assistant/text', data: { text: 'done' } }),
+  ].join('\n') + '\n'), { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+  const frame3 = zlib.zstdCompressSync(Buffer.from(
+    JSON.stringify({ seq: 6, type: 'turn/end', data: {} }) + '\n',
+  ));
+  return Buffer.concat([frame1, frame2, frame3]);
+}
+
+const dshSamples = [
+  { label: 'synthetic/session-a.v3.jsonl.zstd', buf: makeSyntheticDshSession('syn-dsh-a') },
+  { label: 'synthetic/session-b.v3.jsonl.zstd', buf: makeSyntheticDshSession('syn-dsh-b') },
+];
+if (process.env.AGENTMEM_TEST_REAL_DSH === '1') {
+  const dshRoot = path.join(os.homedir(), '.dsh', 'sessions');
+  (function walk(d) {
+    let es; try { es = fs.readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of es) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) walk(p);
+      else if (e.name === 'session.v3.jsonl.zstd') dshSamples.push({ label: path.relative(dshRoot, p), buf: fs.readFileSync(p) });
+    }
+  })(dshRoot);
+}
 let frames = 0; let linesN = 0; let broken = []; let multiLine = 0;
-for (const f of files) {
-  const buf = fs.readFileSync(f);
+for (const sample of dshSamples) {
+  const buf = sample.buf;
   const r = readFrameLines(buf);
   frames += scanFrames(buf).frames.length;
   linesN += r.lines.length;
@@ -53,11 +79,11 @@ for (const f of files) {
     if (prev !== null && o.seq !== prev + 1) { bad = true; break; }
     prev = o.seq;
   }
-  if (bad) broken.push(path.relative(dshRoot, f));
+  if (bad) broken.push(sample.label);
 }
-ok('H1 真实 dsh 会话按帧读完：无残尾无坏帧，seq 连续，下一轮水位停在文件末尾',
-  files.length > 0 && broken.length === 0,
-  `${files.length} 个文件、${frames} 帧、${linesN} 行（${multiLine} 帧含多行）；不连续或读不完的 ${broken.length} 个${broken.length ? `：${broken.slice(0, 3).join(', ')}` : ''}`);
+ok('H1 dsh 多帧 zstd 会话按帧读完：无残尾无坏帧，seq 连续，下一轮水位停在文件末尾',
+  dshSamples.length > 0 && frames >= 6 && multiLine >= 2 && broken.length === 0,
+  `${dshSamples.length} 个会话、${frames} 帧、${linesN} 行（${multiLine} 帧含多行）；不连续或读不完的 ${broken.length} 个${broken.length ? `：${broken.slice(0, 3).join(', ')}` : ''}`);
 
 // ---- H2 raw 块里出现魔数：边界不能被它切开
 const trap = rawFrame(Buffer.concat([Buffer.from('{"x":"'), MAGIC, Buffer.from('"}\n')]));
