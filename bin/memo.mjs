@@ -55,7 +55,7 @@ async function main() {
     process.stdout.write(`${[
       'memo —— 多 agent 共享记忆（本地）',
       '',
-      '  memo add --title "…" [--text "…"] [--type …] [--tags a,b]   写一条',
+      '  memo add --title "…" [--text "…"] [--type …] [--tags a,b] [--scene …] [--scope …] [--search-keys k1,k2]   写一条',
       '      正文从管道进来时加 --stdin：  echo "…" | memo add --title "…" --stdin',
       '  memo recall <查询词> [--limit 8] [--no-rerank] [--exclude-muted] 检索（默认带交叉编码器精排）',
       '  memo mute <id> | --list                                        不自动注入某条记忆 / 查看已静音列表',
