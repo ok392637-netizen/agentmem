@@ -308,7 +308,7 @@ try {
   let rows = [];
   if (wantMemory && claim('')) {
     try {
-      const out = execFileSync(process.execPath, [CLI, 'recall', recallQuery, '--limit', '5', '--json'], {
+      const out = execFileSync(process.execPath, [CLI, 'recall', recallQuery, '--limit', '5', '--exclude-muted', '--json'], {
         env: { ...process.env, AGENTMEM_AGENT: AGENT },
         encoding: 'utf8',
         timeout: Math.max(1, left() - 300),   // 用剩下的预算（见 BUDGET_MS）

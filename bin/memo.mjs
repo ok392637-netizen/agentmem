@@ -8,7 +8,7 @@
 // flywheel 只读 signals/*.jsonl，不经过索引，也不写任何状态。
 // ============================================================================
 import fs from 'node:fs';
-import { ROOT, ensureDirs, touchPresence, cmdAdd, cmdForget, cmdRecall, cmdWho, cmdReindex, cmdFlywheel, SCRIBE_CTX } from '../lib/memo.mjs';
+import { ROOT, ensureDirs, touchPresence, cmdAdd, cmdForget, cmdMute, cmdUnmute, cmdRecall, cmdWho, cmdReindex, cmdFlywheel, SCRIBE_CTX } from '../lib/memo.mjs';
 import { cmdScribe, cmdReview, cmdPending } from '../lib/scribe.mjs';
 import { cmdHistoryScan, cmdHistoryQuery, cmdHistoryProbe, cmdHistoryRedact } from '../lib/chain.mjs';
 import { cmdHandoff, nextDue } from '../lib/handoff.mjs';
@@ -57,7 +57,9 @@ async function main() {
       '',
       '  memo add --title "…" [--text "…"] [--type …] [--tags a,b]   写一条',
       '      正文从管道进来时加 --stdin：  echo "…" | memo add --title "…" --stdin',
-      '  memo recall <查询词> [--limit 8] [--no-rerank]                 检索（默认带交叉编码器精排）',
+      '  memo recall <查询词> [--limit 8] [--no-rerank] [--exclude-muted] 检索（默认带交叉编码器精排）',
+      '  memo mute <id> | --list                                        不自动注入某条记忆 / 查看已静音列表',
+      '  memo unmute <id>                                               恢复自动注入',
       '  memo ui [--port 7777] [--no-open]                              本机网页界面',
       '  memo who                                                      谁在线 + 撞车预警',
       '  memo reindex                                                  从日志重建索引',
@@ -101,6 +103,8 @@ async function main() {
     case 'recall': return await cmdRecall(agent, args);
     case 'who': return cmdWho(agent);
     case 'forget': return cmdForget(agent, args);
+    case 'mute': return cmdMute(agent, args);
+    case 'unmute': return cmdUnmute(agent, args);
     case 'reindex': return await cmdReindex();
     // scribe/review 只用到这几样，单独传进去而不是反过来 import：
     // lib 不依赖 bin，就不会有循环引用。
@@ -119,7 +123,7 @@ async function main() {
       if (args.probe) return cmdHistoryProbe(ROOT);
       if (typeof args.redact === 'string') return await cmdHistoryRedact(ROOT, args.redact);
       return cmdHistoryQuery(ROOT, args);
-    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / who / reindex / scribe / review / pending / history / handoff / flywheel`);
+    default: return die(`未知命令 ${cmd}。可用：add / recall / forget / mute / unmute / who / reindex / scribe / review / pending / history / handoff / flywheel`);
   }
 }
 
